@@ -1,12 +1,12 @@
 # Clipper
 
-Press F2 and the last 30 seconds of your game are on your disk as an mp4. Small enough for Discord without Nitro.
+Press F2 and the last 30 seconds of your game are on your disk as an mp4, small enough for Discord without Nitro.
 
 I made this because existing clip programs do far more than I need, and run like it. Clipper is one exe of 0.6 MB, without an account or an internet connection.
 
 ## What it does
 
-- Notices by itself that a game starts and begins recording. Without a game it does nothing.
+- Starts recording by itself when you start a game, and does nothing the rest of the time.
 - Saves the last 30 seconds with F2, at 60 frames per second and always under 20 MB. You can change all of that.
 - Records all the audio of your PC, even when it is spread over several devices like with a GoXLR, plus your microphone. Or only the game, only Discord, or each in a clip of its own.
 - Shows a message over your game without pulling you out of it.
@@ -56,13 +56,13 @@ Right-click the icon next to the clock and pick Settings.
 | Delete clips after | never, or 7, 30 or 90 days |
 | Also record, never record | programs Clipper should or should not see as a game, picked from what is running now |
 
-The window tells you how big a clip will be. It warns you when that is too big for Discord without Nitro, or when there is too little room for a sharp picture. Everything is also in `settings.txt` next to the program, where you can fill in other values. The window picks up what you change there.
+The window tells you how big a clip will be, and warns you when that is too big for Discord without Nitro or when there is too little room for a sharp picture. Everything is also in `settings.txt` next to the program. You can fill in other values there and the window picks them up.
 
-**Sound** decides what you hear in a clip. Your microphone goes with the voices, so "Game" is really only the game. With "Two clips" one press gives you two videos of the same moment: one with the game, one with Discord and your microphone. If nobody said anything you only get the first. This works with the Discord app, not with Discord in a browser.
+Your microphone goes with the voices, so with Sound on "Game" you really only hear the game. "Two clips" gives you two videos of the same moment with one press: one with the game, and one with Discord and your microphone. If nobody said anything you only get the first. Splitting works with the Discord app, not with Discord in a browser.
 
-**Delete clips after** is off until you turn it on. Old clips then go to the Recycle Bin. Clipper only touches clips that still have the name it gave them, so rename a clip to keep it.
+Old clips stay until you turn on "Delete clips after". From then on they go to the Recycle Bin, except the ones you renamed, because Clipper only touches clips that still have the name it gave them.
 
-**Copy and delete** puts the clip on your clipboard and removes it from your clips folder. Discord still has to read the file when you paste, so it stays in `%TEMP%\Clipper` for a day. Deleted the wrong one? You can get it back from there.
+"Copy and delete" in the clip window puts the clip on your clipboard and removes it from your clips folder. Discord still has to read the file when you paste, so it stays in `%TEMP%\Clipper` for a day. You can also get it back from there if you deleted the wrong one.
 
 ## Build it yourself
 
@@ -93,7 +93,7 @@ One small program sleeps until Windows reports that another window is in front. 
 | `library.rs`, `trash.rs` | the clips on your disk, and the ones that go |
 | `settings.rs`, `clipboard.rs` | settings and log, the clipboard |
 
-The video comes from Windows Graphics Capture, the same route Windows itself uses for screen sharing. Clipper never touches the game or its memory. It records the window of the game, not your whole screen. Only if a fullscreen game does not share its window it records that screen instead, and it pauses as soon as you leave the game.
+The video comes from Windows Graphics Capture, which Windows also uses for screen sharing, so Clipper never touches the game or its memory. It only records the window of the game. Some fullscreen games don't share their window. In that case it records the screen they are on, and pauses as soon as you leave the game.
 
 ## Tests
 
@@ -108,6 +108,6 @@ cargo run --release --example fake_game -- 0 0 1920 1080 60 20 back
 cargo run --release --example record_test -- test.mp4 10 8
 ```
 
-The fake game makes a sound nobody can hear, and `record_test` measures it. That is how you check that the game and other programs stay apart.
+The fake game makes a sound nobody can hear. `record_test` measures it, so you can check that the game and other programs stay apart.
 
 If you change `hdr.hlsl`, run `src\hdr.cmd` to compile the shaders again.
