@@ -1,4 +1,6 @@
 //! Settings from `settings.txt` next to the program, and the log file.
+use crate::audio::Sound;
+use crate::draw::COLORS;
 use std::io::Write;
 use std::path::PathBuf;
 use windows::Win32::Foundation::HANDLE;
@@ -16,10 +18,15 @@ pub struct Settings {
     pub max_mb: f64,
     pub height: u32,
     pub fps: u32,
+    pub sound: Sound,
     pub microphone: String,
     pub folder: PathBuf,
+    /// Throw clips away once they are this many days old. 0 = never.
+    pub delete_after_days: u32,
     pub extra: Vec<String>,
     pub never: Vec<String>,
+    /// The color that stands out, as 0xRRGGBB.
+    pub color: u32,
 }
 
 impl Settings {
@@ -46,25 +53,44 @@ height = {}
 # Frames per second: 30 or 60
 fps = {}
 
+# What you hear in a clip: everything, game, game and discord, discord or two clips.
+# With two clips you get one with the game and one with Discord and your microphone.
+sound = {}
+
 # auto = GoXLR if there is one, otherwise your default microphone. Or: off, or part of the name.
 microphone = {}
 
 # Folder for the clips. Empty = Videos\\Clips
 folder = {folder}
 
+# Move clips to the Recycle Bin once they are this many days old. 0 = never. Renamed clips stay.
+delete_after_days = {}
+
 # Programs Clipper does not recognize as a game, or should leave alone (separated by commas)
 extra_games = {}
 never_record = {}
+
+# Color of what is selected: {}, or your own like #3b5eee
+color = {}
 ",
             self.key_name,
             self.seconds,
             self.max_mb,
             self.height,
             self.fps,
+            self.sound.name(),
             self.microphone,
+            self.delete_after_days,
             self.extra.join(", "),
             self.never.join(", "),
+            COLORS.map(|c| c.0).join(", "),
+            COLORS.iter().find(|c| c.1 == self.color).map_or(format!("#{:06x}", self.color), |c| c.0.into()),
         )
+    }
+
+    /// Would a recording be the same with these other settings?
+    pub fn records_like(&self, other: &Self) -> bool {
+        *self == Self { color: self.color, delete_after_days: self.delete_after_days, ..other.clone() }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -138,6 +164,7 @@ fn parse(text: &str) -> Settings {
     let key = key_code(&get("key")).unwrap_or(VK_F2.0 as u32);
     let folder = get("folder");
     let mic = get("microphone");
+    let sound = get("sound");
     Settings {
         key,
         key_name: key_name(key).unwrap_or_default(),
@@ -145,11 +172,20 @@ fn parse(text: &str) -> Settings {
         max_mb: get("max_mb").replace(',', ".").parse().unwrap_or(20.0f64).clamp(3.0, 2000.0),
         height: get("height").parse().unwrap_or(720).clamp(360, 2160),
         fps: if get("fps").parse().unwrap_or(60) < 45 { 30 } else { 60 },
+        sound: Sound::ALL.iter().find(|s| s.1.eq_ignore_ascii_case(&sound)).map_or(Sound::Everything, |s| s.0),
         microphone: if mic.is_empty() { "auto".into() } else { mic },
         folder: if folder.is_empty() { default_folder() } else { folder.into() },
+        delete_after_days: get("delete_after_days").parse().unwrap_or(0),
         extra: list("extra_games"),
         never: list("never_record"),
+        color: parse_color(&get("color")).unwrap_or(COLORS[0].1),
     }
+}
+
+/// The name of a color, or #rrggbb.
+fn parse_color(s: &str) -> Option<u32> {
+    let own = || s.strip_prefix('#').filter(|h| h.len() == 6).and_then(|h| u32::from_str_radix(h, 16).ok());
+    COLORS.iter().find(|c| c.0.eq_ignore_ascii_case(s)).map(|c| c.1).or_else(own)
 }
 
 pub fn log(s: impl AsRef<str>) {
@@ -174,14 +210,6 @@ pub fn log(s: impl AsRef<str>) {
     }
 }
 
-/// Name of a clip: "FC 27 2026-12-23 21.34.12.mp4", in a folder per game.
-pub fn clip_path(folder: &std::path::Path, game: &str) -> PathBuf {
-    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    folder
-        .join(game)
-        .join(format!("{game} {:04}-{:02}-{:02} {:02}.{:02}.{:02}.mp4", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond))
-}
-
 #[cfg(test)]
 mod test {
     use super::*;
@@ -191,6 +219,7 @@ mod test {
         assert_eq!((s.key, s.seconds, s.max_mb, s.height, s.fps), (0x71, 30, 20.0, 720, 60));
         assert_eq!((s.key_name.as_str(), s.microphone.as_str()), ("F2", "auto"));
         assert!(s.folder.ends_with("Clips") && s.extra.is_empty());
+        assert_eq!((s.sound, s.delete_after_days), (Sound::Everything, 0));
     }
     #[test]
     fn garbage_falls_back_to_the_default() {
@@ -209,12 +238,36 @@ mod test {
             max_mb: 500.0,
             height: 1440,
             fps: 30,
+            sound: Sound::TwoClips,
             microphone: "Chat Mic (TC-Helicon GoXLR)".into(),
             folder: r"D:\My clips".into(),
+            delete_after_days: 30,
             extra: vec!["a.exe".into(), "b.exe".into()],
             never: vec!["c.exe".into()],
+            color: 0x12abcd,
         };
         assert_eq!(parse(&s.to_text().replace('\n', "\r\n")), s);
         assert_eq!(parse(&parse("").to_text()), parse(""));
+        for (sound, _) in Sound::ALL {
+            assert_eq!(parse(&Settings { sound, ..defaults() }.to_text()).sound, sound);
+        }
+        for (_, color) in COLORS {
+            assert_eq!(parse(&Settings { color, ..defaults() }.to_text()).color, color);
+        }
+    }
+    #[test]
+    fn colors_by_name_or_number() {
+        assert_eq!(parse("color = Purple").color, COLORS[1].1);
+        assert_eq!(parse("color = #FF8800").color, 0xff8800);
+        for wrong in ["", "#ff", "#gg0000", "banana"] {
+            assert_eq!(parse(&format!("color = {wrong}")).color, COLORS[0].1, "{wrong}");
+        }
+    }
+    #[test]
+    fn only_a_different_recording_starts_again() {
+        let s = defaults();
+        assert!(s.records_like(&Settings { color: 0, delete_after_days: 7, ..defaults() }));
+        assert!(!s.records_like(&Settings { fps: 30, ..defaults() }));
+        assert!(!s.records_like(&Settings { sound: Sound::Game, ..defaults() }));
     }
 }

@@ -273,7 +273,7 @@ fn test_gpu() -> ID3D11Device {
             None,
             None,
         )
-        .unwrap()
+        .unwrap();
     };
     d.unwrap()
 }

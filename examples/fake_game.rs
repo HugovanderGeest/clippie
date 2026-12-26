@@ -1,8 +1,11 @@
 //! Fake game to test the clipper with: D3D11, flip model, with a pattern you can measure.
 //! fake_game x y width height fps seconds [back|front]
+//! fake_game tone seconds      only an inaudible tone of 23 kHz, like another program next to the game
 //!
-//! Every whole second a white flash of 100 ms and, only on a device that is muted, a tone.
+//! Every whole second a white flash of 100 ms and, only on a device that is muted, a tone. Without
+//! such a device the game makes an inaudible tone of 22 kHz.
 //! HDR=1     a real HDR window, with steps of known brightness
+//! CHILD=1   a second process of the game also makes a tone, of 23 kHz
 //! SWITCH=1  keep jumping between fullscreen and a window, like a game does on Alt+Enter
 use clipper::audio::devices;
 use clipper::clock::{SEC, now};
@@ -37,64 +40,78 @@ extern "system" fn wnd(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(h, m, w, l) }
 }
 
-fn tone(sec: f32) -> Result<()> {
+/// Play `wave` (time to amplitude) the way a game does it: always write as little ahead as possible.
+fn play(d: &IMMDevice, sec: f32, wave: impl Fn(i64) -> f64) -> Result<()> {
+    unsafe {
+        let c: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
+        let f = WAVEFORMATEX {
+            wFormatTag: 1,
+            nChannels: 2,
+            nSamplesPerSec: 48000,
+            nAvgBytesPerSec: 192000,
+            nBlockAlign: 4,
+            wBitsPerSample: 16,
+            cbSize: 0,
+        };
+        c.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            0,
+            0,
+            &f,
+            None,
+        )?;
+        let signal = CreateEventW(None, false, false, None)?;
+        c.SetEventHandle(signal)?;
+        let r: IAudioRenderClient = c.GetService()?;
+        let n = c.GetBufferSize()?;
+        c.Start()?;
+        let t0 = now();
+        while now() - t0 < (sec * SEC as f32) as i64 {
+            WaitForSingleObject(signal, 100);
+            let (queued, start) = (c.GetCurrentPadding()?, now());
+            let free = 480u32.saturating_sub(queued).min(n - queued);
+            if free == 0 {
+                continue;
+            }
+            let b = std::slice::from_raw_parts_mut(r.GetBuffer(free)? as *mut i16, free as usize * 2);
+            for (i, s) in b.chunks_mut(2).enumerate() {
+                s.fill(wave(start + (queued as i64 + i as i64) * SEC / 48000) as i16);
+            }
+            r.ReleaseBuffer(free, 0)?;
+        }
+        Ok(())
+    }
+}
+
+fn sine(hz: f64, t: i64) -> f64 {
+    ((t % SEC) as f64 / 1e7 * hz * std::f64::consts::TAU).sin()
+}
+
+/// A tone nobody can hear: far too high and almost without volume. The recording does pick it up.
+fn inaudible(hz: f64, sec: f32) -> Result<()> {
+    let d = unsafe { devices()?.GetDefaultAudioEndpoint(eRender, eConsole)? };
+    let begin = now();
+    play(&d, sec, |t| {
+        let fade = ((t - begin) as f64 / SEC as f64).min(sec as f64 - (t - begin) as f64 / SEC as f64).clamp(0.0, 1.0);
+        (sine(hz, t) * 40.0 * fade).round()
+    })
+}
+
+/// Tones at the start of every second, on a muted device. Without one: something nobody can hear.
+fn game_sound(sec: f32) -> Result<()> {
     unsafe {
         let list = devices()?.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
         for i in 0..list.GetCount()? {
             let d = list.Item(i)?;
-            if !d.Activate::<Endpoints::IAudioEndpointVolume>(CLSCTX_ALL, None)?.GetMute()?.as_bool() {
-                continue;
+            if d.Activate::<Endpoints::IAudioEndpointVolume>(CLSCTX_ALL, None)?.GetMute()?.as_bool() {
+                println!("tone on muted device: {}", clipper::audio::name(&d));
+                return play(&d, sec, |t| if t % SEC < SEC / 10 { sine(3000.0, t) * 12000.0 } else { 0.0 });
             }
-            println!("tone on muted device: {}", clipper::audio::name(&d));
-            // The way a game does it: always write as little ahead as possible.
-            let c: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
-            let f = WAVEFORMATEX {
-                wFormatTag: 1,
-                nChannels: 2,
-                nSamplesPerSec: 48000,
-                nAvgBytesPerSec: 192000,
-                nBlockAlign: 4,
-                wBitsPerSample: 16,
-                cbSize: 0,
-            };
-            c.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                0,
-                0,
-                &f,
-                None,
-            )?;
-            let signal = CreateEventW(None, false, false, None)?;
-            c.SetEventHandle(signal)?;
-            let r: IAudioRenderClient = c.GetService()?;
-            let n = c.GetBufferSize()?;
-            c.Start()?;
-            let t0 = now();
-            while now() - t0 < (sec * SEC as f32) as i64 {
-                WaitForSingleObject(signal, 100);
-                let (queued, start) = (c.GetCurrentPadding()?, now());
-                let free = 480u32.saturating_sub(queued).min(n - queued);
-                if free == 0 {
-                    continue;
-                }
-                let b = std::slice::from_raw_parts_mut(r.GetBuffer(free)? as *mut i16, free as usize * 2);
-                for (i, s) in b.chunks_mut(2).enumerate() {
-                    let t = start + (queued as i64 + i as i64) * SEC / 48000;
-                    let v = if t % SEC < SEC / 10 {
-                        ((t % SEC) as f64 / 1e7 * 3000.0 * std::f64::consts::TAU).sin() * 12000.0
-                    } else {
-                        0.0
-                    };
-                    s.fill(v as i16);
-                }
-                r.ReleaseBuffer(free, 0)?;
-            }
-            return Ok(());
         }
     }
-    println!("no muted device: no tone");
-    Ok(())
+    println!("no muted device: inaudible tone");
+    inaudible(22_000.0, sec)
 }
 
 /// Brightness in nits of each block on the HDR ladder.
@@ -104,11 +121,19 @@ fn main() -> Result<()> {
     init_mta()?;
     let a: Vec<String> = std::env::args().skip(1).collect();
     let g = |i: usize| a[i].parse::<f32>().unwrap();
+    if a[0] == "tone" {
+        return inaudible(23_000.0, g(1));
+    }
     let (x, y, w, h, fps, sec) = (g(0) as i32, g(1) as i32, g(2) as i32, g(3) as i32, g(4), g(5));
     let front = a.get(6).is_some_and(|s| s == "front");
+    if std::env::var("CHILD").is_ok() {
+        let me = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(me).args(["tone", &a[5]]).spawn().unwrap();
+        std::thread::spawn(move || child.wait());
+    }
     std::thread::spawn(move || {
-        if let Err(e) = tone(sec) {
-            println!("tone: {e}")
+        if let Err(e) = game_sound(sec) {
+            println!("tone: {e}");
         }
     });
     unsafe {

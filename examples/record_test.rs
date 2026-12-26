@@ -1,7 +1,8 @@
 //! Records the fake game the way the real clipper does, saves a clip and measures what it costs.
 //! record_test out.mp4 warmup_sec clip_sec [screen]
 //! HEIGHT=1080 FPS=30  something else than 720p at 60
-use clipper::audio::Audio;
+//! SOUND="two clips"   one of the choices from settings.txt; also says how loud the inaudible tones are
+use clipper::audio::{Audio, HZ, Sound};
 use clipper::capture::{Recording, Request};
 use clipper::clip;
 use clipper::clock::*;
@@ -10,7 +11,7 @@ use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::Threading::*;
-use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
 use windows::core::*;
 
 /// CPU time this program has used so far.
@@ -19,6 +20,16 @@ fn cpu() -> i64 {
     unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u).unwrap() };
     let f = |t: FILETIME| (t.dwHighDateTime as i64) << 32 | t.dwLowDateTime as i64;
     f(k) + f(u)
+}
+
+/// How loud a tone is in stereo audio (its share of the amplitude).
+fn level(pcm: &[i16], tone: f64) -> f64 {
+    let (mut re, mut im) = (0.0, 0.0);
+    for (i, s) in pcm.iter().step_by(2).enumerate() {
+        let (sin, cos) = (i as f64 / HZ as f64 * tone * std::f64::consts::TAU).sin_cos();
+        (re, im) = (re + *s as f64 * cos, im + *s as f64 * sin);
+    }
+    (re * re + im * im).sqrt() * 4.0 / pcm.len() as f64
 }
 
 fn main() -> Result<()> {
@@ -30,7 +41,11 @@ fn main() -> Result<()> {
     unsafe {
         MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
         let h = FindWindowW(w!("ClipperFakeGame"), None)?;
-        let g = Audio::start(len as i64 + 5, "auto", |s| println!("  {s}"));
+        let sound = std::env::var("SOUND").unwrap_or_default();
+        let sound = Sound::ALL.iter().find(|s| s.1 == sound).map_or(Sound::Everything, |s| s.0);
+        let mut game = 0;
+        GetWindowThreadProcessId(h, Some(&mut game));
+        let g = Audio::start(sound, game, len as i64 + 5, "auto", |s| println!("  {s}"));
         let mut o = Recording::start(
             h,
             Request {
@@ -64,11 +79,18 @@ fn main() -> Result<()> {
         );
         let from = snapshot.packets[0].time;
         let to = snapshot.packets.last().unwrap().time + snapshot.format.slot();
-        let pc = g.system.lock().unwrap().cut(from, to);
-        let mic = g.mic.lock().unwrap().cut(from, to);
-        let t = now();
-        clip::write(a[1].as_ref(), &snapshot, clip::Audio::Pcm(&clip::mix(&pc, &mic)))?;
-        println!("clip of {:.2} s saved in {} ms", (to - from) as f64 / SEC as f64, (now() - t) / MS);
+        for (addition, parts) in sound.clips() {
+            let pcm = g.tracks.mix(parts, from, to);
+            let t = now();
+            clip::write(a[1].replace(".mp4", &format!("{addition}.mp4")).as_ref(), &snapshot, clip::Audio::Pcm(&pcm))?;
+            println!(
+                "clip{addition} of {:.2} s saved in {} ms, game: {:.1}, other program: {:.1}",
+                (to - from) as f64 / SEC as f64,
+                (now() - t) / MS,
+                level(&pcm, 22_000.0),
+                level(&pcm, 23_000.0)
+            );
+        }
     }
     Ok(())
 }

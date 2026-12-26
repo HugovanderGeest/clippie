@@ -4,6 +4,7 @@
 //! has nothing to complain about either.
 use crate::clock::{MS, SEC, now};
 use crate::hdr;
+use crate::window::screen_of;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -28,7 +29,7 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::System::WinRT::Direct3D11::*;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, IsIconic};
 use windows::core::*;
 
 /// What the video looks like: size, frame rate and bits per second.
@@ -360,7 +361,7 @@ impl Scaler {
             let s = (target.0 as f64 / source.0 as f64).min(target.1 as f64 / source.1 as f64);
             let fit = |size: i32, d: u32| {
                 let v = (size as f64 * s).round() as i32;
-                if (v - d as i32).abs() <= 2 { (0, d as i32) } else { ((d as i32 - v) / 2, (d as i32 + v) / 2) }
+                if (v - d as i32).abs() <= 2 { (0, d as i32) } else { ((d as i32 - v) / 2, i32::midpoint(d as i32, v)) }
             };
             let ((l, r), (t, b)) = (fit(source.0, target.0), fit(source.1, target.1));
             ctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&RECT { left: l, top: t, right: r, bottom: b }));
@@ -448,6 +449,12 @@ struct Source {
     size: SizeInt32,
 }
 
+fn fills_screen(hwnd: HWND) -> bool {
+    let (mut w, s) = (RECT::default(), screen_of(hwnd).rcMonitor);
+    let known = unsafe { GetWindowRect(hwnd, &mut w) }.is_ok();
+    known && w.left <= s.left && w.top <= s.top && w.right >= s.right && w.bottom >= s.bottom
+}
+
 /// The game's window, or as a last resort the whole screen.
 fn item(hwnd: HWND, screen: bool, mon: HMONITOR) -> Result<GraphicsCaptureItem> {
     let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
@@ -512,7 +519,7 @@ impl Recording {
 
     /// Did the recording stop by itself? Then with which error.
     pub fn done(&mut self) -> Option<Result<()>> {
-        if self.thread.as_ref().is_none_or(|d| d.is_finished()) {
+        if self.thread.as_ref().is_none_or(std::thread::JoinHandle::is_finished) {
             return Some(self.thread.take().map_or(Ok(()), |d| d.join().unwrap_or_else(|_| Err(Error::empty()))));
         }
         None
@@ -620,7 +627,7 @@ impl Color {
     fn refresh(&mut self, hwnd: HWND) -> Result<bool> {
         let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         if mon == self.mon && !self.unsure && unsafe { self.screens.IsCurrent().as_bool() } {
-            return Ok(self.hdr.as_mut().is_some_and(|s| s.refresh()));
+            return Ok(self.hdr.as_mut().is_some_and(super::hdr::HdrScreen::refresh));
         }
         self.screens = unsafe { CreateDXGIFactory1()? };
         self.mon = mon;
@@ -787,9 +794,10 @@ impl<'a> RecordLoop<'a> {
 
     /// Three seconds of nothing while the game is in front. That happens when a game switches between
     /// fullscreen and a window: reconnecting helps. If it stays silent after that, this game does not
-    /// share its window and we record the screen.
+    /// share its window and we record the screen. Only if the game fills it: next to a window there is
+    /// more to see than the game, and that is nobody's business.
     fn no_frames(&mut self) -> Result<()> {
-        self.via_screen = self.retries == 2;
+        self.via_screen = self.retries >= 2 && fills_screen(self.hwnd);
         self.retries += 1;
         if self.via_screen {
             (self.log)("window gives no picture, recording the screen instead".into());
@@ -983,7 +991,7 @@ mod test {
     #[test]
     fn pacer_after_a_pause() {
         let mut r = Pacer { slot: SLOT, due: 100 * MS, held: None };
-        assert!(r.offer('a', 95 * MS).iter().all(|b| b.is_none()));
+        assert!(r.offer('a', 95 * MS).iter().all(std::option::Option::is_none));
         let k: Vec<char> = r.offer('b', 900 * MS).into_iter().flatten().map(|b| b.0).collect();
         assert_eq!(k, ['a', 'b']);
     }

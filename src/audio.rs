@@ -1,7 +1,9 @@
-//! Record audio: everything the PC plays (on every output device at once) plus the microphone.
+//! Record audio: everything the PC plays (on every output device at once), or the game and Discord
+//! each on their own, plus the microphone.
 //!
-//! For the PC audio we use "process loopback" and exclude ourselves. That is not tied to one
-//! device, so Game, Chat, Music, System and Sample of a GoXLR are all in there.
+//! For the PC audio we use "process loopback": all programs except ourselves, or just one. That is
+//! not tied to one device, so Game, Chat, Music, System and Sample of a GoXLR are all in there.
+use crate::clip;
 use crate::clock::{MS, SEC};
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
@@ -10,15 +12,63 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::FunctionDiscovery::{PKEY_Device_EnumeratorName, PKEY_Device_FriendlyName};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{ERROR_TIMEOUT, HANDLE};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, CreateEventW, WaitForSingleObject};
+use windows::Win32::System::Diagnostics::ToolHelp::*;
+use windows::Win32::System::Threading::{AvSetMmThreadCharacteristicsW, CreateEventW, WaitForMultipleObjects};
 use windows::Win32::System::Variant::VT_BLOB;
 use windows::core::*;
 
 pub const HZ: i64 = 48_000;
+
+/// Which sound someone wants in their clips.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Sound {
+    Everything,
+    Game,
+    GameAndDiscord,
+    Discord,
+    /// The game and the voices each in their own clip.
+    TwoClips,
+}
+
+/// Something we record on a track of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    Everything,
+    Game,
+    Discord,
+    Microphone,
+}
+
+impl Sound {
+    /// Every choice, with its name in `settings.txt`.
+    pub const ALL: [(Sound, &str); 5] = [
+        (Sound::Everything, "everything"),
+        (Sound::Game, "game"),
+        (Sound::GameAndDiscord, "game and discord"),
+        (Sound::Discord, "discord"),
+        (Sound::TwoClips, "two clips"),
+    ];
+
+    pub fn name(self) -> &'static str {
+        Self::ALL.iter().find(|s| s.0 == self).map_or("", |s| s.1)
+    }
+
+    /// The clips you get: what comes after the name, and what you hear in it. The microphone belongs
+    /// with the voices, so a clip of only the game is really only the game.
+    pub fn clips(self) -> &'static [(&'static str, &'static [Part])] {
+        match self {
+            Sound::Everything => &[("", &[Part::Everything, Part::Microphone])],
+            Sound::Game => &[("", &[Part::Game])],
+            Sound::GameAndDiscord => &[("", &[Part::Game, Part::Discord, Part::Microphone])],
+            Sound::Discord => &[("", &[Part::Discord, Part::Microphone])],
+            Sound::TwoClips => &[(" game", &[Part::Game]), (" discord", &[Part::Discord, Part::Microphone])],
+        }
+    }
+}
 
 /// Ring buffer with audio where we know exactly at which moment each sample sounded.
 pub struct Track {
@@ -168,16 +218,13 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Done_Impl {
 }
 impl IAgileObject_Impl for Done_Impl {}
 
-/// All audio of the PC, except that of our own process.
-fn open_system() -> Result<Source> {
+/// The audio of one process and everything it started, or of all processes except that one.
+fn open_process(pid: u32, mode: PROCESS_LOOPBACK_MODE) -> Result<Source> {
     unsafe {
         let mut par = AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
-                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                    TargetProcessId: std::process::id(),
-                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
-                },
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS { TargetProcessId: pid, ProcessLoopbackMode: mode },
             },
         };
         // ManuallyDrop: the blob lives on our stack and Windows must not free it.
@@ -190,7 +237,7 @@ fn open_system() -> Result<Source> {
         let done: IActivateAudioInterfaceCompletionHandler = Done(tx).into();
         let op = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&*pv), &done)?;
         if rx.recv_timeout(Duration::from_secs(5)).is_err() {
-            return Err(Error::new(HRESULT(0x800705B4_u32 as _), "opening the audio took too long"));
+            return Err(Error::new(ERROR_TIMEOUT.to_hresult(), "opening the audio took too long"));
         }
         let (mut hr, mut obj) = (HRESULT(0), None);
         op.GetActivateResult(&mut hr, &mut obj)?;
@@ -265,21 +312,114 @@ fn open_mic(d: &IMMDevice) -> Result<Source> {
     Source::open(client, 1, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY)
 }
 
+/// The Discord app and its variants. In a browser we can't tell Discord from the other tabs.
+const DISCORD: [&str; 5] = ["discord.exe", "discordptb.exe", "discordcanary.exe", "discorddevelopment.exe", "vesktop.exe"];
+
+/// Discord runs as a handful of processes. This finds the one that started the others.
+fn first_discord(all: impl Iterator<Item = (u32, u32, String)>) -> Option<u32> {
+    let found: Vec<_> = all.filter(|p| DISCORD.contains(&p.2.to_lowercase().as_str())).collect();
+    found.iter().find(|p| !found.iter().any(|q| q.0 == p.1)).map(|p| p.0)
+}
+
+pub fn discord() -> Option<u32> {
+    unsafe {
+        let list = Owned::new(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?);
+        let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(*list, &mut e).is_ok();
+        first_discord(std::iter::from_fn(|| {
+            let p = more.then(|| {
+                let n = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+                (e.th32ProcessID, e.th32ParentProcessID, String::from_utf16_lossy(&e.szExeFile[..n]))
+            });
+            more = more && Process32NextW(*list, &mut e).is_ok();
+            p
+        }))
+    }
+}
+
+/// Where the sound of a part comes from right now.
+enum Origin {
+    AllExcept(u32),
+    Process(u32),
+    Device(IMMDevice),
+}
+
+impl Origin {
+    fn find(part: Part, game: u32, mic: &str) -> Option<Self> {
+        match part {
+            Part::Everything => Some(Self::AllExcept(std::process::id())),
+            Part::Game => Some(Self::Process(game)),
+            Part::Discord => discord().map(Self::Process),
+            Part::Microphone => pick_mic(mic).map(Self::Device),
+        }
+    }
+
+    /// Different once the sound comes from somewhere else.
+    fn id(&self) -> String {
+        match self {
+            Self::AllExcept(pid) | Self::Process(pid) => pid.to_string(),
+            Self::Device(d) => id(d),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::AllExcept(_) => "running (all output devices)".into(),
+            Self::Process(pid) => format!("running (process {pid})"),
+            Self::Device(d) => name(d),
+        }
+    }
+
+    fn open(&self) -> Result<Source> {
+        match self {
+            Self::AllExcept(pid) => open_process(*pid, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE),
+            Self::Process(pid) => open_process(*pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE),
+            Self::Device(d) => open_mic(d),
+        }
+    }
+}
+
+/// Is there nothing to hear? Not exactly zero: Windows adds a bit of noise of 1 to silence.
+pub fn is_silent(sound: &[i16]) -> bool {
+    sound.iter().all(|s| s.unsigned_abs() <= 16)
+}
+
+/// The last seconds of every part we record.
+#[derive(Clone)]
+pub struct Tracks(Vec<(Part, Arc<Mutex<Track>>)>);
+
+impl Tracks {
+    fn new(sound: Sound, mic: bool, seconds: i64) -> Self {
+        let parts = sound.clips().iter().flat_map(|c| c.1).copied().filter(|p| mic || *p != Part::Microphone);
+        let channels = |p| if p == Part::Microphone { 1 } else { 2 };
+        Self(parts.map(|p| (p, Arc::new(Mutex::new(Track::new(channels(p), seconds))))).collect())
+    }
+
+    /// These parts together between two moments, in stereo.
+    pub fn mix(&self, parts: &[Part], from: i64, to: i64) -> Vec<i16> {
+        let cut = |t: &Mutex<Track>| {
+            let t = t.lock().unwrap();
+            (t.channels, t.cut(from, to))
+        };
+        clip::mix(&self.0.iter().filter(|t| parts.contains(&t.0)).map(|t| cut(&t.1)).collect::<Vec<_>>())
+    }
+}
+
 pub struct Audio {
-    pub system: Arc<Mutex<Track>>,
-    pub mic: Arc<Mutex<Track>>,
+    pub tracks: Tracks,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Audio {
-    pub fn start(seconds: i64, mic_choice: &str, log: impl Fn(String) + Send + 'static) -> Self {
-        let system = Arc::new(Mutex::new(Track::new(2, seconds)));
-        let mic = Arc::new(Mutex::new(Track::new(1, seconds)));
+    /// `game` is the process of the game, `mic` which microphone to use.
+    pub fn start(sound: Sound, game: u32, seconds: i64, mic: &str, log: impl Fn(String) + Send + 'static) -> Self {
+        let mic = mic.to_lowercase();
+        let tracks = Tracks::new(sound, mic != "off", seconds);
         let stop = Arc::new(AtomicBool::new(false));
-        let (s, m, st, choice) = (system.clone(), mic.clone(), stop.clone(), mic_choice.to_lowercase());
-        let thread = std::thread::Builder::new().name("audio".into()).spawn(move || run_loop(&s, &m, &st, &choice, log));
-        Self { system, mic, stop, thread: thread.ok() }
+        let (t, s) = (tracks.clone(), stop.clone());
+        let thread = std::thread::Builder::new().name("audio".into()).spawn(move || run_loop(t, &s, game, &mic, log));
+        Self { tracks, stop, thread: thread.ok() }
     }
 }
 
@@ -294,49 +434,92 @@ impl Drop for Audio {
 
 /// The PC audio arrives through a buffer of only 30 ms, however large you ask for. Be late and
 /// that audio is gone. So we wait for the signal, and this thread runs with priority.
-fn run_loop(system: &Mutex<Track>, mic: &Mutex<Track>, stop: &AtomicBool, choice: &str, log: impl Fn(String)) {
-    let (mut sys, mut mic_source, mut mic_id): (Option<Source>, Option<Source>, String) = (None, None, String::new());
+fn run_loop(tracks: Tracks, stop: &AtomicBool, game: u32, mic: &str, log: impl Fn(String)) {
+    struct Feed {
+        part: Part,
+        track: Arc<Mutex<Track>>,
+        source: Option<Source>,
+        origin: String,
+    }
+    let mut feeds: Vec<Feed> =
+        tracks.0.into_iter().map(|(part, track)| Feed { part, track, source: None, origin: String::new() }).collect();
     let mut checked: Option<Instant> = None;
     let mut task = 0;
     unsafe { _ = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) };
     while !stop.load(Ordering::Relaxed) {
-        // Every 3 seconds: did something drop out, or did the microphone change?
+        // Every 3 seconds: did something drop out, did the microphone change, did Discord (re)start?
         if checked.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
             checked = Some(Instant::now());
-            if sys.is_none() {
-                match open_system() {
-                    Ok(b) => {
-                        log("pc audio: running (all output devices)".into());
-                        sys = Some(b);
-                    }
-                    Err(e) => log(format!("could not open pc audio: {e}")),
+            for f in &mut feeds {
+                let origin = Origin::find(f.part, game, mic);
+                let new = origin.as_ref().map(Origin::id).unwrap_or_default();
+                if new == f.origin && (f.source.is_some() || origin.is_none()) {
+                    continue;
                 }
-            }
-            let d = pick_mic(choice);
-            let new = d.as_ref().map(id).unwrap_or_default();
-            if new != mic_id || (mic_source.is_none() && d.is_some()) {
-                mic_source = None;
-                mic_id = new;
-                if let Some(d) = d {
-                    match open_mic(&d) {
-                        Ok(b) => {
-                            log(format!("microphone: {}", name(&d)));
-                            mic_source = Some(b);
+                (f.source, f.origin) = (None, new);
+                if let Some(o) = origin {
+                    match o.open() {
+                        Ok(s) => {
+                            log(format!("sound of {:?}: {}", f.part, o.describe()));
+                            f.source = Some(s);
                         }
-                        Err(e) => log(format!("could not open microphone {}: {e}", name(&d))),
+                        Err(e) => log(format!("could not open sound of {:?}: {e}", f.part)),
                     }
                 }
             }
         }
-        for (source, track, what) in [(&mut sys, system, "pc audio"), (&mut mic_source, mic, "microphone")] {
-            if let Some(Err(e)) = source.as_ref().map(|b| b.drain(track)) {
-                log(format!("{what} dropped out: {e}"));
-                *source = None;
+        for f in &mut feeds {
+            if let Some(Err(e)) = f.source.as_ref().map(|s| s.drain(&f.track)) {
+                log(format!("sound of {:?} dropped out: {e}", f.part));
+                f.source = None;
             }
         }
-        match sys.as_ref().and_then(|b| b.signal.as_ref()) {
-            Some(h) => unsafe { _ = WaitForSingleObject(**h, 200) },
-            None => std::thread::sleep(Duration::from_millis(100)),
+        let signals: Vec<HANDLE> = feeds.iter().filter_map(|f| f.source.as_ref()?.signal.as_deref().copied()).collect();
+        if signals.is_empty() {
+            std::thread::sleep(Duration::from_millis(100));
+        } else {
+            unsafe { _ = WaitForMultipleObjects(&signals, false, 200) };
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    #[test]
+    fn finds_the_discord_that_started_the_others() {
+        let p = |id, parent, name: &str| (id, parent, name.to_string());
+        let all = [p(4, 0, "System"), p(30, 20, "Discord.exe"), p(20, 9, "Discord.exe"), p(31, 20, "Discord.exe")];
+        assert_eq!(first_discord(all.into_iter()), Some(20));
+        assert_eq!(first_discord([p(5, 4, "discord-notes.exe")].into_iter()), None);
+    }
+    #[test]
+    fn every_choice_records_what_it_says() {
+        let parts = |s, mic| Tracks::new(s, mic, 1).0.iter().map(|t| t.0).collect::<Vec<_>>();
+        assert_eq!(parts(Sound::Everything, true), [Part::Everything, Part::Microphone]);
+        assert_eq!(parts(Sound::Game, true), [Part::Game]);
+        assert_eq!(parts(Sound::TwoClips, true), [Part::Game, Part::Discord, Part::Microphone]);
+        assert_eq!(parts(Sound::Discord, false), [Part::Discord]);
+        for (s, _) in Sound::ALL {
+            let mut parts = parts(s, true);
+            parts.dedup();
+            assert_eq!(parts.len(), Tracks::new(s, true, 1).0.len(), "{s:?} records something twice");
+        }
+    }
+    #[test]
+    fn noise_from_windows_is_still_silence() {
+        assert!(is_silent(&[0, 1, -1, 2]) && is_silent(&[]));
+        assert!(!is_silent(&[0, 1, -200, 1]) && !is_silent(&[i16::MIN]));
+    }
+    #[test]
+    fn a_mix_only_has_the_parts_you_ask_for() {
+        let t = Tracks::new(Sound::TwoClips, true, 1);
+        for (i, (part, track)) in t.0.iter().enumerate() {
+            let v = 100 * 10i16.pow(i as u32);
+            track.lock().unwrap().write(0, Some(&vec![v; if *part == Part::Microphone { 480 } else { 960 }]), 480);
+        }
+        let first = |parts| t.mix(parts, 0, SEC / 100)[..2].to_vec();
+        assert_eq!(first(&[Part::Game]), [100, 100]);
+        assert_eq!(first(&[Part::Discord, Part::Microphone]), [11000, 11000]);
     }
 }

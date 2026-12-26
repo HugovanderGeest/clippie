@@ -8,10 +8,10 @@ I made this because existing clip programs do far more than I need, and run like
 
 - Notices by itself that a game starts and begins recording. Without a game it does nothing.
 - Saves the last 30 seconds with F2, at 60 frames per second and always under 20 MB. You can change all of that.
-- Records all the audio of your PC, even when it is spread over several devices like with a GoXLR, plus your microphone.
+- Records all the audio of your PC, even when it is spread over several devices like with a GoXLR, plus your microphone. Or only the game, only Discord, or each in a clip of its own.
 - Shows a message over your game without pulling you out of it.
 - Has a window to shorten a clip and zoom in on something. One button puts the result on your clipboard, ready to paste in Discord or WhatsApp.
-- Can delete the clip right after copying, so your disk does not fill up.
+- Can delete the clip right after copying, and throw away old clips by itself, so your disk does not fill up.
 - Handles HDR screens: the clip gets normal colors and is not too bright.
 
 ## What it costs
@@ -49,11 +49,18 @@ Right-click the icon next to the clock and pick Settings.
 | Resolution | 720p, 1080p or 1440p |
 | Frame rate | 30 or 60 fps |
 | Discord limit | 20 MB (free), 50 MB (Nitro Basic) or 500 MB (Nitro) |
+| Color | of everything that is selected: seven to choose from, or your own |
+| Sound | everything, game, game + Discord, Discord, or two clips |
 | Microphone | automatic, off, or one you pick |
 | Save clips in | any folder |
-| Also record, never record | programs Clipper should or should not see as a game |
+| Delete clips after | never, or 7, 30 or 90 days |
+| Also record, never record | programs Clipper should or should not see as a game, picked from what is running now |
 
-The window tells you how big a clip will be. It warns you when that is too big for Discord without Nitro, or when there is too little room for a sharp picture. Everything is also in `settings.txt` next to the program, where you can fill in other values.
+The window tells you how big a clip will be. It warns you when that is too big for Discord without Nitro, or when there is too little room for a sharp picture. Everything is also in `settings.txt` next to the program, where you can fill in other values. The window picks up what you change there.
+
+**Sound** decides what you hear in a clip. Your microphone goes with the voices, so "Game" is really only the game. With "Two clips" one press gives you two videos of the same moment: one with the game, one with Discord and your microphone. If nobody said anything you only get the first. This works with the Discord app, not with Discord in a browser.
+
+**Delete clips after** is off until you turn it on. Old clips then go to the Recycle Bin. Clipper only touches clips that still have the name it gave them, so rename a clip to keep it.
 
 **Copy and delete** puts the clip on your clipboard and removes it from your clips folder. Discord still has to read the file when you paste, so it stays in `%TEMP%\Clipper` for a day. Deleted the wrong one? You can get it back from there.
 
@@ -79,13 +86,14 @@ One small program sleeps until Windows reports that another window is in front. 
 | `recorder.rs`, `popup.rs` | F2 and the message over the game |
 | `capture.rs` | video from Windows to the encoder, and the last seconds in memory |
 | `hdr.rs`, `hdr.hlsl` | converting HDR to normal colors |
-| `audio.rs` | PC audio and microphone |
+| `audio.rs` | the sound of the PC, the game, Discord and the microphone |
 | `clip.rs`, `edit.rs` | writing the mp4, shortening and zooming |
 | `trim_window.rs`, `settings_window.rs` | the two windows |
 | `window.rs`, `draw.rs` | what those windows share |
-| `settings.rs`, `trash.rs`, `clipboard.rs` | settings and log, deleted clips, the clipboard |
+| `library.rs`, `trash.rs` | the clips on your disk, and the ones that go |
+| `settings.rs`, `clipboard.rs` | settings and log, the clipboard |
 
-The video comes from Windows Graphics Capture, the same route Windows itself uses for screen sharing. Clipper never touches the game or its memory.
+The video comes from Windows Graphics Capture, the same route Windows itself uses for screen sharing. Clipper never touches the game or its memory. It records the window of the game, not your whole screen. Only if a fullscreen game does not share its window it records that screen instead, and it pauses as soon as you leave the game.
 
 ## Tests
 
@@ -99,5 +107,7 @@ With a fake game you can try the whole recording without a real one. Start one f
 cargo run --release --example fake_game -- 0 0 1920 1080 60 20 back
 cargo run --release --example record_test -- test.mp4 10 8
 ```
+
+The fake game makes a sound nobody can hear, and `record_test` measures it. That is how you check that the game and other programs stay apart.
 
 If you change `hdr.hlsl`, run `src\hdr.cmd` to compile the shaders again.

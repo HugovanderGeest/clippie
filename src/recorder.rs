@@ -1,18 +1,17 @@
 //! Records one game until it closes. Runs as its own process: when the game is done all memory is
 //! free again, and if something goes wrong the game does not notice.
-use clipper::audio::Audio;
-use clipper::capture::{Recording, Request};
+use clipper::audio::{Audio, Tracks, is_silent};
+use clipper::capture::{Recording, Request, Snapshot};
 use clipper::clock::{MS, SEC, now};
 use clipper::popup::Popup;
-use clipper::settings::{self, log};
-use clipper::{clip, game};
+use clipper::settings::{self, Settings, log};
+use clipper::{clip, draw, game, library, window};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use windows::Win32::Foundation::*;
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -24,7 +23,7 @@ const KEY: i32 = 1;
 struct Recorder {
     game: HWND,
     name: String,
-    settings: settings::Settings,
+    settings: Settings,
     capture: Recording,
     audio: Audio,
     popup: Popup,
@@ -44,30 +43,13 @@ pub fn run(hwnd: isize) -> Result<()> {
         let Some(path) = game::path_of(h) else { return Ok(()) };
         let mut t = [0u16; 256];
         let n = GetWindowTextW(h, &mut t).max(0) as usize;
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
         let name = game::name_of(&path, &String::from_utf16_lossy(&t[..n]));
         MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
         let settings = settings::load();
-        let k = WNDCLASSW {
-            lpfnWndProc: Some(proc),
-            hInstance: GetModuleHandleW(None)?.into(),
-            lpszClassName: w!("ClipperRecorder"),
-            ..Default::default()
-        };
-        RegisterClassW(&k);
-        let window = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            k.lpszClassName,
-            w!("Clipper recorder"),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(k.hInstance),
-            None,
-        )?;
+        draw::set_accent(settings.color);
+        let window = window::create_hidden(w!("ClipperRecorder"), proc)?;
         WINDOW.set(window);
         let request = Request {
             length: settings.seconds * SEC,
@@ -77,7 +59,7 @@ pub fn run(hwnd: isize) -> Result<()> {
             via_screen: false,
         };
         let o = Recorder {
-            audio: Audio::start(settings.seconds + 6, &settings.microphone, log),
+            audio: Audio::start(settings.sound, pid, settings.seconds + 6, &settings.microphone, log),
             capture: Recording::start(h, request, log),
             popup: Popup::new()?,
             game: h,
@@ -124,7 +106,7 @@ fn update_key() {
         if GetForegroundWindow() == h && RegisterHotKey(Some(v), KEY, MOD_NOREPEAT, key).is_err() {
             log(format!("key {name} is taken by another program"));
             with_recorder(|o| {
-                o.popup.show(o.game, &format!("{name} does not work"), "Another program already uses this key", false)
+                o.popup.show(o.game, &format!("{name} does not work"), "Another program already uses this key", false);
             });
         }
     }
@@ -135,9 +117,17 @@ fn with_recorder(f: impl FnOnce(&mut Recorder)) {
         if let Ok(mut o) = o.try_borrow_mut()
             && let Some(o) = o.as_mut()
         {
-            f(o)
+            f(o);
         }
-    })
+    });
+}
+
+/// What came of it.
+struct Saved {
+    seconds: i64,
+    clips: usize,
+    /// Of the largest clip.
+    mb: f64,
 }
 
 fn save_clip(o: &mut Recorder) {
@@ -145,60 +135,69 @@ fn save_clip(o: &mut Recorder) {
         return;
     }
     let end = now();
-    let (buffer, pc, mic) = (o.capture.buffer.clone(), o.audio.system.clone(), o.audio.mic.clone());
-    let (max_mb, sec, busy) = (o.settings.max_mb, o.settings.seconds, o.busy.clone());
-    let target = settings::clip_path(&o.settings.folder, &o.name);
+    let (buffer, tracks, busy) = (o.capture.buffer.clone(), o.audio.tracks.clone(), o.busy.clone());
+    let (settings, name) = (o.settings.clone(), o.name.clone());
     let v = WINDOW.get().0 as isize;
     std::thread::spawn(move || {
         // Wait a moment, so the picture and audio of right now are included.
         std::thread::sleep(Duration::from_millis(150));
-        let g = buffer.lock().unwrap().grab(end - sec * SEC, clip::video_bytes(max_mb, sec));
-        let r = (|| -> Result<i64> {
-            let (Some(a), Some(z)) = (g.packets.first(), g.packets.last()) else {
-                return Err(Error::new(E_FAIL, "no picture yet"));
-            };
-            let (from, to) = (a.time, (z.time + g.format.slot()).max(end));
-            let pcm = clip::mix(&pc.lock().unwrap().cut(from, to), &mic.lock().unwrap().cut(from, to));
-            std::fs::create_dir_all(target.parent().unwrap())?;
-            let t = now();
-            clip::write(&target, &g, clip::Audio::Pcm(&pcm))?;
-            log(format!(
-                "clip: {} ({:.1} s, {:.1} MB, {} ms)",
-                target.display(),
-                (to - from) as f64 / SEC as f64,
-                std::fs::metadata(&target).map_or(0, |m| m.len()) as f64 / 1e6,
-                (now() - t) / MS
-            ));
-            Ok((to - from + SEC / 2) / SEC)
-        })();
-        let seconds = match r {
-            Ok(s) => s as isize,
-            Err(e) => {
-                log(format!("clip failed: {e}"));
-                -1
-            }
-        };
-        let bytes = std::fs::metadata(&target).map_or(0, |m| m.len());
+        let bytes = clip::video_bytes(settings.max_mb, settings.seconds);
+        let video = buffer.lock().unwrap().grab(end - settings.seconds * SEC, bytes);
+        let saved = write_clips(&video, end, &tracks, &settings, &name).inspect_err(|e| log(format!("clip failed: {e}"))).ok();
         busy.store(false, Ordering::Release);
-        unsafe { _ = PostMessageW(Some(HWND(v as _)), M_SAVED, WPARAM(bytes as usize), LPARAM(seconds)) };
+        let p = Box::into_raw(Box::new(saved)) as usize;
+        unsafe { _ = PostMessageW(Some(HWND(v as _)), M_SAVED, WPARAM(p), LPARAM(0)) };
     });
+}
+
+/// One clip, or two of the same moment with different sound.
+fn write_clips(video: &Snapshot, end: i64, tracks: &Tracks, settings: &Settings, game: &str) -> Result<Saved> {
+    let (Some(first), Some(last)) = (video.packets.first(), video.packets.last()) else {
+        return Err(Error::new(E_FAIL, "no picture yet"));
+    };
+    let (from, to) = (first.time, (last.time + video.format.slot()).max(end));
+    let (folder, name) = (settings.folder.join(game), library::new_name(game));
+    std::fs::create_dir_all(&folder)?;
+    let mut saved = Saved { seconds: (to - from + SEC / 2) / SEC, clips: 0, mb: 0.0 };
+    // The first one last: then it is the newest, and the first you see in the clip window.
+    for (n, (addition, parts)) in settings.sound.clips().iter().enumerate().rev() {
+        let t = now();
+        let sound = tracks.mix(parts, from, to);
+        if n > 0 && is_silent(&sound) {
+            log(format!("no clip{addition}: there was nothing to hear"));
+            continue;
+        }
+        let target = folder.join(format!("{name}{addition}.mp4"));
+        clip::write(&target, video, clip::Audio::Pcm(&sound))?;
+        let mb = library::megabytes(&target);
+        (saved.clips, saved.mb) = (saved.clips + 1, saved.mb.max(mb));
+        let (sec, ms) = ((to - from) as f64 / SEC as f64, (now() - t) / MS);
+        log(format!("clip: {} ({sec:.1} s, {mb:.1} MB, {ms} ms)", target.display()));
+    }
+    Ok(saved)
+}
+
+fn show_result(o: &mut Recorder, saved: Option<Saved>) {
+    let Some(Saved { seconds, clips, mb }) = saved else {
+        return o.popup.show(o.game, "Could not save the clip", "See clipper.log for what went wrong", false);
+    };
+    draw::set_accent(settings::load().color); // you may have picked another one by now
+    let title = if clips == 1 { "Clip saved".into() } else { format!("{clips} clips saved") };
+    let sub = match clip::needs_nitro(mb) {
+        None => format!("{seconds} seconds, ready to share"),
+        Some(nitro) => format!("{seconds} seconds, {mb:.0} MB: needs {nitro}"),
+    };
+    o.popup.show(o.game, &title, &sub, true);
 }
 
 extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match m {
             WM_HOTKEY => with_recorder(save_clip),
-            M_SAVED => with_recorder(|o| match l.0 {
-                -1 => o.popup.show(o.game, "Could not save the clip", "See clipper.log for what went wrong", false),
-                s => {
-                    let mb = w.0 as f64 / 1e6;
-                    let sub = match clip::needs_nitro(mb) {
-                        None => format!("{s} seconds, ready to share"),
-                        Some(nitro) => format!("{s} seconds, {mb:.0} MB: needs {nitro}"),
-                    };
-                    o.popup.show(o.game, "Clip saved", &sub, true)
-                }
-            }),
+            M_SAVED => {
+                let saved = *Box::from_raw(w.0 as *mut Option<Saved>);
+                with_recorder(|o| show_result(o, saved));
+            }
             WM_TIMER => {
                 let mut stop = false;
                 with_recorder(|o| {

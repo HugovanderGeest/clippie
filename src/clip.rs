@@ -45,20 +45,17 @@ pub fn video_bytes(max_mb: f64, seconds: i64) -> usize {
     (max_mb * 1e6 * 0.98 - (seconds + 2) as f64 * AUDIO_BPS as f64 / 8.0) as usize
 }
 
-/// PC audio (stereo) and microphone (mono) together, with soft limiting instead of crackling.
-pub fn mix(pc: &[i16], mic: &[i16]) -> Vec<i16> {
+/// Sounds (how many channels, the samples) together in stereo, with soft limiting instead of crackling.
+pub fn mix(sounds: &[(usize, Vec<i16>)]) -> Vec<i16> {
     const KNEE: f32 = 26_000.0;
     const ROOM: f32 = 32_767.0 - KNEE;
-    pc.as_chunks::<2>()
-        .0
-        .iter()
-        .enumerate()
-        .flat_map(|(i, s)| {
-            let m = mic.get(i).copied().unwrap_or(0) as i32;
-            [s[0], s[1]].map(|v| {
-                let v = (v as i32 + m) as f32;
-                if v.abs() <= KNEE { v as i16 } else { (v.signum() * (KNEE + ROOM * ((v.abs() - KNEE) / ROOM).tanh())) as i16 }
-            })
+    let frames = sounds.iter().map(|(channels, s)| s.len() / channels).max().unwrap_or(0);
+    (0..frames * 2)
+        .map(|i| {
+            // Mono goes to both sides.
+            let one = |(channels, s): &(usize, Vec<i16>)| s.get(i * channels / 2).copied().unwrap_or(0) as i32;
+            let v = sounds.iter().map(one).sum::<i32>() as f32;
+            if v.abs() <= KNEE { v as i16 } else { (v.signum() * (KNEE + ROOM * ((v.abs() - KNEE) / ROOM).tanh())) as i16 }
         })
         .collect()
 }

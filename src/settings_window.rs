@@ -1,18 +1,22 @@
-//! The settings window: everything in `settings.txt`, one row per setting.
+//! The settings window: everything in `settings.txt`. On the left what the video looks like, on the
+//! right what goes in it and where it ends up.
 //!
 //! Every click is saved right away. It also says how big a clip will get, and warns when that is too
 //! big for Discord without Nitro or too small to look good.
+use crate::audio::{self, Sound};
 use crate::capture::{Format, target_size};
 use crate::clip::{self, DISCORD};
 use crate::draw::*;
 use crate::settings::{self, Settings, log};
 use crate::window::{self, Rect, SCALE, in_rect};
-use crate::{audio, recording_changed};
+use crate::{game, library, settings_changed};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
@@ -20,18 +24,39 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 const CLASS: PCWSTR = w!("ClipperSettings");
-const W: f32 = 740.0;
-const H: f32 = 668.0;
 const MARGIN: f32 = 40.0;
-const ROW: f32 = 56.0;
-const ITEM_H: f32 = 40.0;
-/// Where the buttons start.
-const X: f32 = 200.0;
-const FULL: f32 = W - X - MARGIN;
 const GAP: f32 = 8.0;
-const FORECAST_Y: f32 = 28.0 + 5.0 * ROW;
-/// Rows below the forecast start here.
-const LOWER_Y: f32 = FORECAST_Y + 66.0;
+/// Two columns, this wide.
+const COLUMN: f32 = 500.0;
+const LEFT: f32 = MARGIN;
+const RIGHT: f32 = LEFT + COLUMN + 56.0;
+const W: f32 = RIGHT + COLUMN + MARGIN;
+
+/// A setting is a name with the buttons below it.
+const NAME_H: f32 = 26.0;
+const BUTTON_H: f32 = 40.0;
+const ROW: f32 = NAME_H + BUTTON_H + 16.0;
+/// Or a name, the value below it and a button on the right.
+const VALUE_ROW: f32 = 64.0;
+/// A line of explanation below the buttons.
+const HINT_H: f32 = 24.0;
+
+const KEY_Y: f32 = 24.0;
+const LENGTH_Y: f32 = KEY_Y + ROW;
+const HEIGHT_Y: f32 = LENGTH_Y + ROW;
+const FPS_Y: f32 = HEIGHT_Y + ROW;
+const LIMIT_Y: f32 = FPS_Y + ROW;
+const COLOR_Y: f32 = LIMIT_Y + ROW + 2.0 * HINT_H;
+
+const SOUND_Y: f32 = KEY_Y;
+const MICROPHONE_Y: f32 = SOUND_Y + ROW + HINT_H;
+const FOLDER_Y: f32 = MICROPHONE_Y + ROW;
+const DELETE_Y: f32 = FOLDER_Y + VALUE_ROW;
+const EXTRA_Y: f32 = DELETE_Y + ROW + HINT_H;
+const NEVER_Y: f32 = EXTRA_Y + VALUE_ROW;
+
+const FOOT_Y: f32 = COLOR_Y + ROW;
+const H: f32 = FOOT_Y + 44.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum List {
@@ -46,9 +71,13 @@ enum Action {
     Height(u32),
     Fps(u32),
     Limit(f64),
+    Color(u32),
+    OtherColor,
+    Sound(Sound),
     Microphone(&'static str),
     MicrophoneMenu,
     Folder,
+    DeleteAfter(u32),
     Add(List),
     Clear(List),
 }
@@ -62,25 +91,33 @@ struct Item {
 
 struct Window {
     settings: Settings,
+    /// What the watcher knows about.
+    passed_on: Settings,
     /// Size of the screen, for the shape of the video.
     screen: (i32, i32),
+    /// How many clips are too old with these settings.
+    old_clips: usize,
     waiting_for_key: bool,
-    changed: bool,
     error: Option<&'static str>,
 }
 
 thread_local!(static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) });
 
-/// Buttons next to each other, over the full width.
-fn buttons(y: f32, options: Vec<(String, bool, Action)>) -> impl Iterator<Item = Item> {
-    let n = options.len() as f32;
-    let w = (FULL - GAP * (n - 1.0)) / n;
-    options.into_iter().enumerate().map(move |(i, (label, on, action))| Item {
-        rect: (X + i as f32 * (w + GAP), y, w, ITEM_H),
-        label,
-        on,
-        action,
-    })
+/// Buttons next to each other, over the full width of a column. A longer label gets a wider button if
+/// they would not fit otherwise.
+fn buttons(x: f32, y: f32, options: Vec<(String, bool, Action)>) -> Vec<Item> {
+    let room = COLUMN - GAP * (options.len() - 1) as f32;
+    let longest = options.iter().map(|o| o.0.chars().count()).max().unwrap_or(0) as f32;
+    let even = longest * 9.0 + 16.0 < room / options.len() as f32;
+    let share = |label: &str| if even { 1.0 } else { label.chars().count() as f32 + 5.0 };
+    let total: f32 = options.iter().map(|o| share(&o.0)).sum();
+    let mut x = x;
+    let place = |(label, on, action): (String, bool, Action)| {
+        let rect = (x, y + NAME_H, room * share(&label) / total, BUTTON_H);
+        x += rect.2 + GAP;
+        Item { rect, label, on, action }
+    };
+    options.into_iter().map(place).collect()
 }
 
 /// The usual choices, plus whatever else someone wrote in the file.
@@ -104,43 +141,82 @@ fn limit(mb: f64) -> String {
     }
 }
 
+fn sound_name(sound: Sound) -> &'static str {
+    match sound {
+        Sound::Everything => "Everything",
+        Sound::Game => "Game",
+        Sound::GameAndDiscord => "Game + Discord",
+        Sound::Discord => "Discord",
+        Sound::TwoClips => "Two clips",
+    }
+}
+
+fn days(n: u32) -> String {
+    match n {
+        0 => "Never".into(),
+        1 => "1 day".into(),
+        n => format!("{n} days"),
+    }
+}
+
 impl Window {
+    fn new(settings: Settings, screen: (i32, i32)) -> Self {
+        let mut w = Self { passed_on: settings.clone(), settings, screen, old_clips: 0, waiting_for_key: false, error: None };
+        w.settings_are_in();
+        w
+    }
+
+    /// Work out what follows from the settings.
+    fn settings_are_in(&mut self) {
+        set_accent(self.settings.color);
+        let s = &self.settings;
+        self.old_clips = library::old_clips(&s.folder, s.delete_after_days, SystemTime::now()).len();
+    }
+
     fn items(&self) -> Vec<Item> {
         let s = &self.settings;
-        let row = |n: usize| 28.0 + n as f32 * ROW;
-        let lower = |n: usize| LOWER_Y + n as f32 * ROW;
         let key = if self.waiting_for_key { "Press a key".into() } else { s.key_name.clone() };
-        let mut out = vec![Item { rect: (X, row(0), 120.0, ITEM_H), label: key, on: self.waiting_for_key, action: Action::Key }];
+        let rect = (LEFT, KEY_Y + NAME_H, 120.0, BUTTON_H);
+        let mut out = vec![Item { rect, label: key, on: self.waiting_for_key, action: Action::Key }];
 
         let all = choices(&[15, 30, 60, 120], s.seconds).into_iter();
-        out.extend(buttons(row(1), all.map(|v| (duration(v), v == s.seconds, Action::Seconds(v))).collect()));
+        out.extend(buttons(LEFT, LENGTH_Y, all.map(|v| (duration(v), v == s.seconds, Action::Seconds(v))).collect()));
         let all = choices(&[720, 1080, 1440], s.height).into_iter();
-        out.extend(buttons(row(2), all.map(|v| (format!("{v}p"), v == s.height, Action::Height(v))).collect()));
-        out.extend(buttons(row(3), [30, 60].map(|v| (format!("{v} fps"), v == s.fps, Action::Fps(v))).into()));
+        out.extend(buttons(LEFT, HEIGHT_Y, all.map(|v| (format!("{v}p"), v == s.height, Action::Height(v))).collect()));
+        out.extend(buttons(LEFT, FPS_Y, [30, 60].map(|v| (format!("{v} fps"), v == s.fps, Action::Fps(v))).into()));
         let all = choices(&DISCORD.map(|d| d.1), s.max_mb).into_iter();
-        out.extend(buttons(row(4), all.map(|v| (limit(v), v == s.max_mb, Action::Limit(v))).collect()));
+        out.extend(buttons(LEFT, LIMIT_Y, all.map(|v| (limit(v), v == s.max_mb, Action::Limit(v))).collect()));
+        let mut colors: Vec<_> = COLORS.map(|(_, v)| (String::new(), v == s.color, Action::Color(v))).into();
+        colors.push(("Other".into(), colors.iter().all(|c| !c.1), Action::OtherColor));
+        out.extend(buttons(LEFT, COLOR_Y, colors));
 
+        let all = Sound::ALL.into_iter().map(|(v, _)| (sound_name(v).into(), v == s.sound, Action::Sound(v)));
+        out.extend(buttons(RIGHT, SOUND_Y, all.collect()));
         let is = |name: &str| s.microphone.eq_ignore_ascii_case(name);
         let other = !is("auto") && !is("off");
         out.extend(buttons(
-            lower(0),
+            RIGHT,
+            MICROPHONE_Y,
             vec![
                 ("Automatic".into(), is("auto"), Action::Microphone("auto")),
                 ("Off".into(), is("off"), Action::Microphone("off")),
                 (if other { s.microphone.clone() } else { "Choose".into() }, other, Action::MicrophoneMenu),
             ],
         ));
+        let all = choices(&[0, 7, 30, 90], s.delete_after_days).into_iter();
+        out.extend(buttons(RIGHT, DELETE_Y, all.map(|v| (days(v), v == s.delete_after_days, Action::DeleteAfter(v))).collect()));
+
         let right = |y: f32, from_right: f32, w: f32, label: &str, action: Action| Item {
-            rect: (W - MARGIN - from_right - w, y, w, ITEM_H),
+            rect: (RIGHT + COLUMN - from_right - w, y + 6.0, w, BUTTON_H),
             label: label.into(),
             on: false,
             action,
         };
-        out.push(right(lower(1), 0.0, 100.0, "Change", Action::Folder));
-        for (n, list) in [(2, List::Extra), (3, List::Never)] {
-            out.push(right(lower(n), 0.0, 100.0, "Add", Action::Add(list)));
+        out.push(right(FOLDER_Y, 0.0, 100.0, "Change", Action::Folder));
+        for (y, list) in [(EXTRA_Y, List::Extra), (NEVER_Y, List::Never)] {
+            out.push(right(y, 0.0, 100.0, "Add", Action::Add(list)));
             if !self.list(list).is_empty() {
-                out.push(right(lower(n), 100.0 + GAP, 76.0, "Clear", Action::Clear(list)));
+                out.push(right(y, 100.0 + GAP, 76.0, "Clear", Action::Clear(list)));
             }
         }
         out
@@ -183,6 +259,28 @@ impl Window {
         tips.into_iter().filter(|t| t.0).map(|t| t.1).take(2).collect()
     }
 
+    /// What you will hear.
+    fn sound_hint(&self) -> String {
+        let and_you = if self.settings.microphone.eq_ignore_ascii_case("off") { "" } else { " and your microphone" };
+        match self.settings.sound {
+            Sound::Everything => format!("Everything your PC plays{and_you}."),
+            Sound::Game => "Only the game. No voices, no music, no microphone.".into(),
+            Sound::GameAndDiscord => format!("The game, Discord{and_you}. No music.").replace(", Discord.", " and Discord."),
+            Sound::Discord => format!("Only Discord{and_you}."),
+            Sound::TwoClips => format!("One clip with the game, one with Discord{and_you}."),
+        }
+    }
+
+    /// What happens to old clips, and whether that is happening right now.
+    fn delete_hint(&self) -> (String, bool) {
+        match (self.settings.delete_after_days, self.old_clips) {
+            (0, _) => ("Clips stay until you delete them yourself.".into(), false),
+            (_, 0) => ("Then they go to the Recycle Bin. Rename a clip to keep it.".into(), false),
+            (_, 1) => ("1 clip goes to the Recycle Bin now. Rename a clip to keep it.".into(), true),
+            (_, n) => (format!("{n} clips go to the Recycle Bin now. Rename a clip to keep it."), true),
+        }
+    }
+
     fn change(&mut self, f: impl FnOnce(&mut Settings)) {
         let before = self.settings.clone();
         f(&mut self.settings);
@@ -191,61 +289,90 @@ impl Window {
         if self.settings == before {
             return;
         }
-        self.changed = true;
         if let Err(e) = self.settings.save() {
             log(format!("could not save settings: {e}"));
             self.error = Some("Could not save settings.txt");
+        }
+        self.settings_are_in();
+    }
+
+    /// Someone may have changed the file by hand.
+    fn read_again(&mut self) {
+        let s = settings::load();
+        if s != self.settings && self.error.is_none() {
+            self.settings = s;
+        }
+        self.settings_are_in();
+    }
+
+    /// Tell the watcher, so the game that is running gets recorded with the new settings.
+    fn pass_on(&mut self) {
+        if self.settings != self.passed_on {
+            settings_changed(!self.settings.records_like(&self.passed_on));
+            self.passed_on = self.settings.clone();
         }
     }
 
     fn draw(&self, dc: HDC, w: i32, h: i32) {
         let v = Canvas::new(dc, w, h, SCALE.get());
         v.fill(0.0, 0.0, W + 1.0, H + 1.0, BACK);
-        let label = |y: f32, t: &str| v.text(t, (MARGIN, y, X - MARGIN - GAP, ITEM_H), 16.0, Font::Regular, TEXT, Align::Left);
-        for (n, t) in ["Clip key", "Clip length", "Resolution", "Frame rate", "Discord limit"].into_iter().enumerate() {
-            label(28.0 + n as f32 * ROW, t);
-        }
-        for (n, t) in ["Microphone", "Save clips in", "Also record", "Never record"].into_iter().enumerate() {
-            label(LOWER_Y + n as f32 * ROW, t);
+        let line = |t: &str, x: f32, y: f32, w: f32, rgb: u32| {
+            v.text(t, (x, y, w, HINT_H), 15.0, Font::Regular, rgb, Align::Left);
+        };
+        for (t, x, y) in [
+            ("Clip key", LEFT, KEY_Y),
+            ("Clip length", LEFT, LENGTH_Y),
+            ("Resolution", LEFT, HEIGHT_Y),
+            ("Frame rate", LEFT, FPS_Y),
+            ("Discord limit", LEFT, LIMIT_Y),
+            ("Color", LEFT, COLOR_Y),
+            ("Sound", RIGHT, SOUND_Y),
+            ("Microphone", RIGHT, MICROPHONE_Y),
+            ("Save clips in", RIGHT, FOLDER_Y),
+            ("Delete clips after", RIGHT, DELETE_Y),
+            ("Also record", RIGHT, EXTRA_Y),
+            ("Never record", RIGHT, NEVER_Y),
+        ] {
+            line(t, x, y, COLUMN, TEXT);
         }
         for i in self.items() {
+            let back = match i.action {
+                Action::Color(rgb) => rgb,
+                _ if i.on => accent(),
+                _ => SURFACE,
+            };
+            let front = if back == SURFACE { TEXT } else { text_on(back) };
             let r = i.rect;
-            v.fill(r.0, r.1, r.2, r.3, if i.on { ACCENT } else { SURFACE });
-            let inner = (r.0 + 8.0, r.1, r.2 - 16.0, r.3);
-            v.text(&i.label, inner, 15.0, Font::Bold, if i.on { WHITE } else { TEXT }, Align::Center);
+            v.fill(r.0, r.1, r.2, r.3, back);
+            if let (Action::Color(_), true) = (i.action, i.on) {
+                v.text("\u{e73e}", r, 18.0, Font::Icon, front, Align::Center);
+            }
+            v.text(&i.label, (r.0 + 6.0, r.1, r.2 - 12.0, r.3), 15.0, Font::Bold, front, Align::Center);
         }
-        let hint = "F1 to F24, Insert, Home, End, PageUp, PageDown or Pause";
-        v.text(hint, (X + 136.0, 28.0, FULL - 136.0, ITEM_H), 14.0, Font::Regular, MUTED, Align::Left);
 
+        // Below or next to the buttons: what it means.
+        let below = |y: f32| y + NAME_H + BUTTON_H + 4.0;
+        let tone = |warning: bool| if warning { WARNING } else { MUTED };
+        let hint = "F1 to F24, Insert, Home, End, PageUp, PageDown or Pause";
+        v.text(hint, (LEFT + 136.0, KEY_Y + NAME_H, COLUMN - 136.0, BUTTON_H), 14.0, Font::Regular, MUTED, Align::Left);
         for (n, (t, warning)) in self.forecast().into_iter().enumerate() {
-            let y = FORECAST_Y - 6.0 + n as f32 * 24.0;
-            v.text(&t, (X, y, FULL, 24.0), 15.0, Font::Regular, if warning { WARNING } else { MUTED }, Align::Left);
+            line(&t, LEFT, below(LIMIT_Y) + n as f32 * HINT_H, COLUMN, tone(warning));
         }
-        let value = |n: f32, t: &str, w: f32| {
-            v.text(t, (X, LOWER_Y + n * ROW, w, ITEM_H), 15.0, Font::Regular, MUTED, Align::Left);
-        };
-        value(1.0, &self.settings.folder.display().to_string(), FULL - 116.0);
-        for (n, list, empty) in
-            [(2.0, List::Extra, "Games Clipper does not recognize"), (3.0, List::Never, "Programs to leave alone")]
+        line(&self.sound_hint(), RIGHT, below(SOUND_Y), COLUMN, MUTED);
+        let (t, warning) = self.delete_hint();
+        line(&t, RIGHT, below(DELETE_Y), COLUMN, tone(warning));
+        line(&self.settings.folder.display().to_string(), RIGHT, FOLDER_Y + HINT_H, COLUMN - 116.0, MUTED);
+        for (y, list, empty) in
+            [(EXTRA_Y, List::Extra, "Games Clipper does not recognize"), (NEVER_Y, List::Never, "Programs to leave alone")]
         {
-            let names = self.list(list);
-            if names.is_empty() {
-                value(n, empty, FULL - 116.0);
-            } else {
-                value(n, &names.join(", "), FULL - 116.0 - 84.0);
+            match self.list(list).join(", ") {
+                names if names.is_empty() => line(empty, RIGHT, y + HINT_H, COLUMN - 116.0, MUTED),
+                names => line(&names, RIGHT, y + HINT_H, COLUMN - 200.0, MUTED),
             }
         }
-        let foot = (MARGIN, H - 50.0, W - 2.0 * MARGIN, 24.0);
         match self.error {
-            Some(e) => v.text(e, foot, 14.0, Font::Regular, WARNING, Align::Left),
-            None => v.text(
-                "Saved right away. Counts as soon as you go back to your game.",
-                foot,
-                14.0,
-                Font::Regular,
-                MUTED,
-                Align::Left,
-            ),
+            Some(e) => line(e, LEFT, FOOT_Y, W - 2.0 * MARGIN, WARNING),
+            None => line("Saved right away. Counts as soon as you go back to your game.", LEFT, FOOT_Y, W - 2.0 * MARGIN, MUTED),
         }
         v.done();
     }
@@ -275,6 +402,21 @@ fn pick(h: HWND, folder: bool, start: &Path) -> Option<PathBuf> {
     }
 }
 
+/// The Windows dialog to pick a color.
+fn pick_color(h: HWND, now: u32) -> Option<u32> {
+    let mut own = [color(SURFACE); 16];
+    let mut c = CHOOSECOLORW {
+        lStructSize: size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: h,
+        rgbResult: color(now),
+        lpCustColors: own.as_mut_ptr(),
+        Flags: CC_RGBINIT | CC_FULLOPEN,
+        ..Default::default()
+    };
+    // Swapping red and blue works the same in both directions.
+    unsafe { ChooseColorW(&mut c) }.as_bool().then(|| color(c.rgbResult.0).0)
+}
+
 /// Can we put clips here?
 fn writable(folder: &Path) -> bool {
     let test = folder.join("clipper-test.tmp");
@@ -283,21 +425,43 @@ fn writable(folder: &Path) -> bool {
     ok
 }
 
-fn microphone_menu(h: HWND) -> Option<String> {
-    let names = audio::microphones();
+/// A menu at the mouse. Returns which of the options it was; `last` goes below a line.
+fn choose(h: HWND, options: &[String], none: PCWSTR, last: Option<PCWSTR>) -> Option<usize> {
     unsafe {
         let m = CreatePopupMenu().ok()?;
-        for (i, n) in names.iter().enumerate() {
-            _ = AppendMenuW(m, MF_STRING, i + 1, &HSTRING::from(n));
+        for (i, t) in options.iter().enumerate() {
+            _ = AppendMenuW(m, MF_STRING, i + 1, &HSTRING::from(t.replace('&', "&&")));
         }
-        if names.is_empty() {
-            _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, w!("No microphone found"));
+        if options.is_empty() {
+            _ = AppendMenuW(m, MF_STRING | MF_GRAYED, 0, none);
+        }
+        if let Some(t) = last {
+            _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
+            _ = AppendMenuW(m, MF_STRING, options.len() + 1, t);
         }
         let mut p = POINT::default();
         _ = GetCursorPos(&mut p);
         let k = TrackPopupMenu(m, TPM_RETURNCMD, p.x, p.y, None, h, None).0 as usize;
         _ = DestroyMenu(m);
-        names.into_iter().nth(k.checked_sub(1)?)
+        k.checked_sub(1)
+    }
+}
+
+/// "Halo - Main menu    halo.exe", as one line in a menu.
+fn menu_line(title: &str, exe: &str) -> String {
+    let short: String = title.chars().map(|c| if c.is_control() { ' ' } else { c }).take(48).collect();
+    let more = if title.chars().count() > 48 { "..." } else { "" };
+    format!("{}{more}\t{exe}", short.trim_end())
+}
+
+/// Pick a program: one that is running now, or browse for it.
+fn pick_program(h: HWND, known: &[String]) -> Option<String> {
+    let running: Vec<_> = game::running().into_iter().filter(|p| !known.contains(&p.1)).collect();
+    let lines: Vec<_> = running.iter().map(|(title, exe)| menu_line(title, exe)).collect();
+    let n = choose(h, &lines, w!("Nothing else is running"), Some(w!("Browse...")))?;
+    match running.into_iter().nth(n) {
+        Some((_, exe)) => Some(exe),
+        None => Some(pick(h, false, Path::new(""))?.file_name()?.to_string_lossy().to_lowercase()),
     }
 }
 
@@ -310,9 +474,17 @@ fn act(h: HWND, action: Action) {
         Action::Height(v) => change(&|s| s.height = v),
         Action::Fps(v) => change(&|s| s.fps = v),
         Action::Limit(v) => change(&|s| s.max_mb = v),
+        Action::Color(v) => change(&|s| s.color = v),
+        Action::OtherColor => {
+            if let Some(v) = pick_color(h, accent()) {
+                change(&|s| s.color = v);
+            }
+        }
+        Action::Sound(v) => change(&|s| s.sound = v),
         Action::Microphone(v) => change(&|s| s.microphone = v.into()),
         Action::MicrophoneMenu => {
-            if let Some(name) = microphone_menu(h) {
+            let names = audio::microphones();
+            if let Some(name) = choose(h, &names, w!("No microphone found"), None).and_then(|n| names.get(n)) {
                 change(&|s| s.microphone = name.clone());
             }
         }
@@ -324,9 +496,10 @@ fn act(h: HWND, action: Action) {
                 None => {}
             }
         }
+        Action::DeleteAfter(v) => change(&|s| s.delete_after_days = v),
         Action::Add(list) => {
-            let Some(p) = pick(h, false, Path::new("")) else { return };
-            let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            let known = with_window(|w| w.list(list).clone()).unwrap_or_default();
+            let Some(name) = pick_program(h, &known) else { return };
             change(&|s| {
                 s.extra.retain(|n| *n != name);
                 s.never.retain(|n| *n != name);
@@ -334,13 +507,6 @@ fn act(h: HWND, action: Action) {
             });
         }
         Action::Clear(list) => change(&|s| if list == List::Extra { &mut s.extra } else { &mut s.never }.clear()),
-    }
-}
-
-/// Tell the watcher, so the game that is running gets recorded with the new settings.
-fn pass_on() {
-    if with_window(|w| std::mem::take(&mut w.changed)) == Some(true) {
-        recording_changed();
     }
 }
 
@@ -391,9 +557,13 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 window::resize(h, W, H);
                 window::repaint(h);
             }
-            WM_ACTIVATE if w.0 & 0xffff == 0 => pass_on(),
+            WM_ACTIVATE => {
+                let away = w.0 & 0xffff == 0;
+                with_window(|w| if away { w.pass_on() } else { w.read_again() });
+                window::repaint(h);
+            }
             WM_DESTROY => {
-                pass_on();
+                with_window(Window::pass_on);
                 PostQuitMessage(0);
             }
             _ => return DefWindowProcW(h, m, w, l),
@@ -409,16 +579,8 @@ pub fn run() -> Result<()> {
     let _sta = init_sta()?;
     window::dark_menus();
     let h = window::create(CLASS, w!("Clipper settings"), proc)?;
-    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    unsafe { _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi) };
-    let r = mi.rcMonitor;
-    WINDOW.set(Some(Window {
-        settings: settings::load(),
-        screen: (r.right - r.left, r.bottom - r.top),
-        waiting_for_key: false,
-        changed: false,
-        error: None,
-    }));
+    let r = window::screen_of(h).rcMonitor;
+    WINDOW.set(Some(Window::new(settings::load(), (r.right - r.left, r.bottom - r.top))));
     window::resize(h, W, H);
     window::show_centered(h);
     window::handle_messages();
@@ -431,7 +593,7 @@ mod test {
     fn window(text: impl FnOnce(&mut Settings)) -> Window {
         let mut settings = settings::defaults();
         text(&mut settings);
-        Window { settings, screen: (1920, 1080), waiting_for_key: false, changed: false, error: None }
+        Window::new(settings, (1920, 1080))
     }
     #[test]
     fn warns_when_it_does_not_fit_without_nitro() {
@@ -444,15 +606,39 @@ mod test {
         assert_eq!(quality.0, "Blurry in fast scenes. Try 720p or 30 fps.");
     }
     #[test]
+    fn says_what_you_will_hear() {
+        let hint = |sound, mic: &str| window(|s| (s.sound, s.microphone) = (sound, mic.into())).sound_hint();
+        assert_eq!(hint(Sound::GameAndDiscord, "auto"), "The game, Discord and your microphone. No music.");
+        assert_eq!(hint(Sound::GameAndDiscord, "off"), "The game and Discord. No music.");
+        assert_eq!(hint(Sound::TwoClips, "auto"), "One clip with the game, one with Discord and your microphone.");
+        assert_eq!(hint(Sound::Everything, "off"), "Everything your PC plays.");
+    }
+    #[test]
+    fn a_program_fits_on_one_line() {
+        assert_eq!(menu_line("Halo", "halo.exe"), "Halo\thalo.exe");
+        assert_eq!(menu_line("a\tb", "a.exe"), "a b\ta.exe");
+        assert_eq!(menu_line(&"x".repeat(60), "a.exe"), format!("{}...\ta.exe", "x".repeat(48)));
+    }
+    #[test]
     fn exactly_one_choice_is_on_and_nothing_overlaps() {
-        for w in [window(|_| {}), window(|s| (s.seconds, s.height, s.max_mb) = (45, 900, 100.0))] {
+        let odd = |s: &mut Settings| {
+            (s.seconds, s.height, s.max_mb, s.color, s.delete_after_days) = (45, 900, 100.0, 0x123456, 14);
+            (s.extra, s.never) = (vec!["a.exe".into()], vec!["b.exe".into()]);
+            s.microphone = "Chat Mic (TC-HELICON GoXLR Mini)".into();
+        };
+        for w in [window(|_| {}), window(odd)] {
             let items = w.items();
             let on = |f: fn(&Action) -> bool| items.iter().filter(|i| i.on && f(&i.action)).count();
             assert_eq!(on(|a| matches!(a, Action::Seconds(_))), 1);
             assert_eq!(on(|a| matches!(a, Action::Height(_))), 1);
             assert_eq!(on(|a| matches!(a, Action::Limit(_))), 1);
+            assert_eq!(on(|a| matches!(a, Action::Sound(_))), 1);
+            assert_eq!(on(|a| matches!(a, Action::DeleteAfter(_))), 1);
+            assert_eq!(on(|a| matches!(a, Action::Color(_) | Action::OtherColor)), 1);
             for (n, a) in items.iter().enumerate() {
-                assert!(a.rect.0 >= X && a.rect.0 + a.rect.2 <= W - MARGIN + 0.1, "{:?}", a.action);
+                let column = if a.rect.0 < RIGHT { LEFT } else { RIGHT };
+                assert!(a.rect.0 >= column && a.rect.0 + a.rect.2 <= column + COLUMN + 0.1, "{:?}", a.action);
+                assert!(a.rect.1 + a.rect.3 <= FOOT_Y, "{:?}", a.action);
                 for b in &items[n + 1..] {
                     let (a, b) = (a.rect, b.rect);
                     assert!(a.0 + a.2 <= b.0 || b.0 + b.2 <= a.0 || a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1);

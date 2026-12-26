@@ -61,6 +61,12 @@ pub fn register(class: PCWSTR, proc: Proc, background: HBRUSH) -> Result<HINSTAN
     }
 }
 
+/// A window nobody sees, only to receive messages.
+pub fn create_hidden(class: PCWSTR, proc: Proc) -> Result<HWND> {
+    let inst = register(class, proc, HBRUSH::default())?;
+    unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("Clipper"), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst), None) }
+}
+
 /// A normal window that is not visible yet, with a title bar in the color of the window itself.
 pub fn create(class: PCWSTR, title: PCWSTR, proc: Proc) -> Result<HWND> {
     unsafe {
@@ -97,14 +103,19 @@ pub fn resize(h: HWND, width: f32, height: f32) {
     }
 }
 
+/// Size and place of the screen this window is on: all of it, and the part without the taskbar.
+pub fn screen_of(h: HWND) -> MONITORINFO {
+    let mut m = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe { _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m) };
+    m
+}
+
 pub fn show_centered(h: HWND) {
     unsafe {
-        let (mut r, mut mi) = (RECT::default(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() });
+        let (mut r, w) = (RECT::default(), screen_of(h).rcWork);
         _ = GetWindowRect(h, &mut r);
-        _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi);
-        let w = mi.rcWork;
-        let x = (w.left + w.right - r.right + r.left) / 2;
-        let y = ((w.top + w.bottom - r.bottom + r.top) / 2).max(w.top);
+        let x = i32::midpoint(w.left + w.right - r.right, r.left);
+        let y = i32::midpoint(w.top + w.bottom - r.bottom, r.top).max(w.top);
         _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
         _ = ShowWindow(h, SW_SHOW);
         _ = SetForegroundWindow(h);
@@ -145,6 +156,15 @@ pub fn cursor(h: HWND) -> (f32, f32) {
     }
     let s = SCALE.get();
     (p.x as f32 / s, p.y as f32 / s)
+}
+
+/// Give a window that is only one color another one.
+pub fn set_background(h: HWND, rgb: u32) {
+    unsafe {
+        let old = SetClassLongPtrW(h, GCLP_HBRBACKGROUND, CreateSolidBrush(color(rgb)).0 as isize);
+        _ = DeleteObject(HGDIOBJ(old as _));
+        _ = InvalidateRect(Some(h), None, true);
+    }
 }
 
 pub fn repaint(h: HWND) {

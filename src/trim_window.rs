@@ -8,10 +8,9 @@ use crate::draw::*;
 use crate::edit::{self, Info, Zoom};
 use crate::settings::{self, log};
 use crate::window::{self, Rect, SCALE, in_rect};
-use crate::{clip, trash};
+use crate::{clip, library, trash};
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::path::PathBuf;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::*;
@@ -127,39 +126,9 @@ impl IMFMediaEngineNotify_Impl for Signals_Impl {
     }
 }
 
-/// All clips, newest first. Cuts are left out.
-fn find_clips(folder: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<(SystemTime, PathBuf)> = vec![];
-    let mut folders = vec![folder.to_path_buf()];
-    while let Some(m) = folders.pop() {
-        for e in std::fs::read_dir(m).into_iter().flatten().flatten() {
-            let (p, Ok(md)) = (e.path(), e.metadata()) else { continue };
-            if md.is_dir() {
-                folders.push(p);
-            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")) && !is_cut(&p) {
-                out.push((md.modified().unwrap_or(SystemTime::UNIX_EPOCH), p));
-            }
-        }
-    }
-    out.sort_by(|a, b| b.cmp(a));
-    out.into_iter().map(|(_, p)| p).collect()
-}
-
 /// Which clip to show after clip `gone` left the list.
 fn index_without(gone: usize, shown: usize, left: usize) -> usize {
     (shown - usize::from(gone < shown)).min(left.saturating_sub(1))
-}
-
-/// "... cut 1.mp4", or "... knip 1.mp4" from version 1.0.
-fn is_cut(p: &Path) -> bool {
-    let stem = p.file_stem().unwrap_or_default().to_string_lossy();
-    [" cut ", " knip "].iter().filter_map(|w| stem.rsplit_once(w)).any(|(_, n)| n.parse::<u32>().is_ok())
-}
-
-/// The first free name: "... cut 1.mp4", "... cut 2.mp4".
-fn free_name(source: &Path) -> PathBuf {
-    let stem = source.file_stem().unwrap_or_default().to_string_lossy().to_string();
-    (1..).map(|n| source.with_file_name(format!("{stem} cut {n}.mp4"))).find(|p| !p.exists()).unwrap()
 }
 
 fn clock_text(t: i64) -> String {
@@ -321,7 +290,7 @@ impl Trimmer {
                 if whole && !delete {
                     return Ok(source.clone());
                 }
-                let target = if delete { trash::place_for(&source)? } else { free_name(&source) };
+                let target = if delete { trash::place_for(&source)? } else { library::name_for_cut(&source) };
                 if whole {
                     std::fs::copy(&source, &target)?;
                     trash::touch(&target)?;
@@ -349,7 +318,7 @@ impl Trimmer {
             self.notice = Some((t.into(), false));
             return;
         }
-        let mb = std::fs::metadata(&target).map_or(0, |m| m.len()) as f64 / 1e6;
+        let mb = library::megabytes(&target);
         log(format!("on clipboard: {} ({mb:.1} MB)", target.display()));
         if let Some(how) = c.delete {
             self.delete(c.source, how);
@@ -386,14 +355,18 @@ impl Trimmer {
         });
     }
 
-    /// Someone may have picked another folder in the settings window.
+    /// Someone may have picked another folder or color in the settings window.
     fn check_settings(&mut self) -> bool {
         let s = settings::load();
         self.max_mb = s.max_mb;
+        if s.color != accent() {
+            set_accent(s.color);
+            window::set_background(self.crop, s.color);
+        }
         if s.folder == self.folder || self.busy {
             return false;
         }
-        self.clips = find_clips(&s.folder);
+        self.clips = library::clips(&s.folder);
         self.folder = s.folder;
         self.index = 0;
         self.load();
@@ -404,7 +377,7 @@ impl Trimmer {
         let v = Canvas::new(dc, w, h, SCALE.get());
         v.fill(0.0, 0.0, W, self.height() + 2.0, BACK);
         let icon = |k: Button, glyph: &str, on: bool| {
-            v.text(glyph, self.button(k), 16.0, Font::Icon, if on { TEXT } else { FAINT }, Align::Center)
+            v.text(glyph, self.button(k), 16.0, Font::Icon, if on { TEXT } else { FAINT }, Align::Center);
         };
         icon(Button::Settings, "\u{e713}", true);
         let folder = if self.clips.is_empty() { "Open folder" } else { "Show in folder" };
@@ -415,7 +388,7 @@ impl Trimmer {
             v.text(title, (0.0, y, W, 40.0), 28.0, Font::Bold, TEXT, Align::Center);
             let hint = "Start a game and press F2. Your clip will show up here.";
             let (t, rgb) =
-                self.notice.as_ref().map_or((hint, MUTED), |n| (n.0.as_str(), if n.1 { ACCENT_TEXT } else { WARNING }));
+                self.notice.as_ref().map_or((hint, MUTED), |n| (n.0.as_str(), if n.1 { accent_text() } else { WARNING }));
             v.text(t, (0.0, y + 44.0, W, 28.0), 17.0, Font::Regular, rgb, Align::Center);
             v.done();
             return;
@@ -430,7 +403,7 @@ impl Trimmer {
         let y = self.line_y();
         let (left, right) = (self.x_from(self.from), self.x_from(self.to));
         v.fill(MARGIN, y, FULL, LINE_H, SURFACE);
-        v.fill(left, y, right - left, LINE_H, ACCENT);
+        v.fill(left, y, right - left, LINE_H, accent());
         for x in [left, right - GRIP] {
             v.fill(x, y, GRIP, LINE_H, TEXT);
             v.fill(x + GRIP / 2.0 - 1.0, y + 14.0, 2.0, LINE_H - 28.0, BACK);
@@ -449,7 +422,7 @@ impl Trimmer {
         v.text(&seconds(self.to - self.from), (MARGIN, y - 4.0, 380.0, 30.0), 22.0, Font::Bold, TEXT, Align::Left);
         let mb = self.mb();
         let (sub, rgb) = match (&self.notice, self.zoom, clip::needs_nitro(mb)) {
-            (Some((t, ok)), ..) => (t.clone(), if *ok { ACCENT_TEXT } else { WARNING }),
+            (Some((t, ok)), ..) => (t.clone(), if *ok { accent_text() } else { WARNING }),
             (None, _, Some(nitro)) => (format!("About {mb:.0} MB: on Discord this needs {nitro}"), WARNING),
             (None, Some(z), _) if self.now >= z.from && self.now <= z.to => ("Drag the frame, scroll to resize it".into(), MUTED),
             (None, Some(_), _) => ("Click the zoom block to see the frame".into(), MUTED),
@@ -458,8 +431,8 @@ impl Trimmer {
         v.text(&sub, (MARGIN, y + 26.0, 380.0, 24.0), 15.0, Font::Regular, rgb, Align::Left);
         let button = |k: Button, t: &str, main: bool, font: Font| {
             let r = self.button(k);
-            v.fill(r.0, r.1, r.2, r.3, if main { ACCENT } else { SURFACE });
-            v.text(t, r, 16.0, font, if main { WHITE } else { TEXT }, Align::Center);
+            v.fill(r.0, r.1, r.2, r.3, if main { accent() } else { SURFACE });
+            v.text(t, r, 16.0, font, if main { text_on(accent()) } else { TEXT }, Align::Center);
         };
         button(Button::Play, if self.playing() { "\u{e769}" } else { "\u{e768}" }, false, Font::Icon);
         button(Button::Zoom, if self.zoom.is_some() { "Remove zoom" } else { "Zoom in" }, false, Font::Bold);
@@ -734,8 +707,8 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                         with_trimmer(|t| t.browse(t.index + 1));
                         arrange(h);
                     }
-                    Some(Button::Play) => _ = with_trimmer(|t| t.play_or_pause()),
-                    Some(Button::Zoom) => _ = with_trimmer(|t| t.toggle_zoom()),
+                    Some(Button::Play) => _ = with_trimmer(Trimmer::play_or_pause),
+                    Some(Button::Zoom) => _ = with_trimmer(Trimmer::toggle_zoom),
                     Some(Button::Copy) => _ = with_trimmer(|t| t.copy(false)),
                     Some(Button::CopyAndDelete) => _ = with_trimmer(|t| t.copy(true)),
                     Some(Button::Folder) => show_in_folder(),
@@ -786,7 +759,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_KEYDOWN => {
                 match VIRTUAL_KEY(w.0 as u16) {
-                    VK_SPACE => _ = with_trimmer(|t| t.play_or_pause()),
+                    VK_SPACE => _ = with_trimmer(Trimmer::play_or_pause),
                     VK_RETURN => _ = with_trimmer(|t| t.copy(false)),
                     VK_ESCAPE => _ = DestroyWindow(h),
                     VK_LEFT => {
@@ -803,7 +776,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             WM_TIMER => {
                 let was = with_trimmer(|t| t.now);
-                with_trimmer(|t| t.tick());
+                with_trimmer(Trimmer::tick);
                 if was != with_trimmer(|t| t.now) {
                     refresh(h);
                 }
@@ -823,7 +796,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 refresh(h);
             }
             WM_ACTIVATE if w.0 & 0xffff != 0 => {
-                if with_trimmer(|t| t.check_settings()) == Some(true) {
+                if with_trimmer(Trimmer::check_settings) == Some(true) {
                     arrange(h);
                 }
                 refresh(h);
@@ -851,7 +824,8 @@ pub fn run(path: Option<PathBuf>) -> Result<()> {
         let _sta = init_sta()?;
         MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
         let settings = settings::load();
-        let mut clips = find_clips(&settings.folder);
+        set_accent(settings.color);
+        let mut clips = library::clips(&settings.folder);
         let mut index = 0;
         if let Some(p) = path {
             index = clips.iter().position(|c| *c == p).unwrap_or_else(|| {
@@ -861,7 +835,7 @@ pub fn run(path: Option<PathBuf>) -> Result<()> {
         }
         let h = window::create(CLASS, w!("Clipper"), proc)?;
         let inst = window::register(w!("ClipperVideo"), video_proc, HBRUSH::default())?;
-        window::register(CROP, crop_proc, CreateSolidBrush(color(ACCENT)))?;
+        window::register(CROP, crop_proc, CreateSolidBrush(color(accent())))?;
         let child = |ex: WINDOW_EX_STYLE, class: PCWSTR, style: WINDOW_STYLE| {
             CreateWindowExW(ex, class, None, style, 0, 0, 10, 10, Some(h), None, Some(inst), None)
         };
@@ -921,10 +895,7 @@ mod test {
     }
 
     #[test]
-    fn cuts_and_times() {
-        assert!(is_cut(Path::new(r"C:\x\FC 27 2026-12-23 21.34.12 cut 2.mp4")));
-        assert!(is_cut(Path::new(r"C:\x\FC 27 2026-12-23 21.34.12 knip 2.mp4")));
-        assert!(!is_cut(Path::new(r"C:\x\FC 27 2026-12-23 21.34.12.mp4")));
+    fn times() {
         assert_eq!(clock_text(65 * SEC + SEC / 2), "1:05.5");
         assert_eq!(seconds(10 * SEC), "10 seconds");
         assert_eq!(seconds(95 * SEC / 10), "9.5 seconds");

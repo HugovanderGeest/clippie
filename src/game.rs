@@ -1,8 +1,8 @@
 //! Is this window a game? We only look from the outside: path, name and size.
 use crate::settings::Settings;
+use crate::window::screen_of;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
-use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -129,6 +129,47 @@ fn known_to_windows(path: &str) -> bool {
     }
 }
 
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe { _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4) };
+    cloaked != 0
+}
+
+/// Parts of Windows (and us) that have a window without being a program you would pick.
+const NOT_A_PROGRAM: [&str; 4] = ["clipper.exe", "explorer.exe", "applicationframehost.exe", "textinputhost.exe"];
+
+/// The programs with a window right now, as title and exe. The one you used last comes first.
+pub fn running() -> Vec<(String, String)> {
+    extern "system" fn add(h: HWND, l: LPARAM) -> BOOL {
+        let out = unsafe { &mut *(l.0 as *mut Vec<(String, String)>) };
+        let is_main = unsafe {
+            IsWindowVisible(h).as_bool()
+                && GetWindow(h, GW_OWNER).is_err()
+                && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 == 0
+        };
+        let title = title(h);
+        if is_main
+            && !title.is_empty()
+            && !is_cloaked(h)
+            && let Some(path) = path_of(h)
+        {
+            let exe = exe_of(&path);
+            if !NOT_A_PROGRAM.contains(&exe.as_str()) && !out.iter().any(|p| p.1 == exe) {
+                out.push((title, exe));
+            }
+        }
+        true.into()
+    }
+    let mut out = vec![];
+    unsafe { _ = EnumWindows(Some(add), LPARAM(&mut out as *mut _ as isize)) };
+    out
+}
+
+/// "C:\Games\FC27.exe" -> "fc27.exe"
+fn exe_of(path: &str) -> String {
+    path.rsplit('\\').next().unwrap_or("").to_lowercase()
+}
+
 /// Turn a title or folder name into something a file name can be.
 fn tidy(s: &str) -> String {
     let s: String = s.chars().filter(|c| !r#"\/:*?"<>|™®©"#.contains(*c) && !c.is_control()).collect();
@@ -159,7 +200,7 @@ pub fn name_of(path: &str, title: &str) -> String {
 
 /// Does this program belong to a game (apart from its window)?
 fn is_game_program(path: &str, settings: &Settings) -> bool {
-    let exe = path.rsplit('\\').next().unwrap_or("").to_lowercase();
+    let exe = exe_of(path);
     if settings.never.contains(&exe) {
         return false;
     }
@@ -182,14 +223,11 @@ pub fn judge(hwnd: HWND, settings: &Settings) -> Verdict {
         if !is_game_program(&path, settings) {
             return Verdict::No;
         }
-        let mut cloaked = 0u32;
-        _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
-        let (mut r, mut m) = (RECT::default(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() });
+        let mut r = RECT::default();
         _ = GetClientRect(hwnd, &mut r);
-        _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut m);
         let area = |r: RECT| (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
         // At least a third of the screen; launchers and splash screens are smaller.
-        if cloaked != 0 || IsIconic(hwnd).as_bool() || area(r) * 3 < area(m.rcMonitor) {
+        if is_cloaked(hwnd) || IsIconic(hwnd).as_bool() || area(r) * 3 < area(screen_of(hwnd).rcMonitor) {
             return Verdict::Later;
         }
         Verdict::Yes(Game { name: name_of(&path, &title(hwnd)), exe: path })

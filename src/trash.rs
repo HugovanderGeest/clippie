@@ -1,10 +1,14 @@
 //! Clips you copied and deleted. They stay in the temp folder for a day: Discord can still read the
 //! file that is on the clipboard, and a mistake can be undone. After that the space is free again.
+//! Clips that go because they are old end up in the Recycle Bin instead.
 use std::io::Result;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+use windows::Win32::UI::Shell::*;
+use windows::core::PCWSTR;
 
-const KEEP: Duration = Duration::from_secs(24 * 3600);
+const KEEP: Duration = Duration::from_hours(24);
 
 pub fn folder() -> PathBuf {
     std::env::temp_dir().join("Clipper")
@@ -51,6 +55,19 @@ fn patiently(f: impl Fn() -> Result<()>) -> Result<()> {
     f()
 }
 
+/// Move a clip to the Recycle Bin without asking. Returns whether that worked.
+pub fn recycle(clip: &Path) -> bool {
+    // Windows wants a list of names here, and the list ends with an empty one.
+    let list: Vec<u16> = clip.as_os_str().encode_wide().chain([0, 0]).collect();
+    let mut o = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(list.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NO_UI).0 as u16,
+        ..Default::default()
+    };
+    unsafe { SHFileOperationW(&mut o) == 0 && !o.fAnyOperationsAborted.as_bool() }
+}
+
 /// Throw away what has been here for more than a day.
 pub fn clean_up() {
     clean(&folder(), SystemTime::now());
@@ -77,9 +94,9 @@ mod test {
             std::fs::write(folder.join(n), "x").unwrap();
         }
         let now = SystemTime::now();
-        clean(&folder, now + Duration::from_secs(23 * 3600));
+        clean(&folder, now + Duration::from_hours(23));
         assert!(folder.join("a.mp4").exists());
-        clean(&folder, now + Duration::from_secs(25 * 3600));
+        clean(&folder, now + Duration::from_hours(25));
         assert!(!folder.join("a.mp4").exists() && folder.join("b.txt").exists());
         std::fs::remove_file(folder.join("b.txt")).unwrap();
         std::fs::remove_dir(&folder).unwrap();

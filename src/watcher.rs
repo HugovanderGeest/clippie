@@ -1,12 +1,12 @@
 //! The watcher. Does nothing until Windows reports that another window is in front.
 use clipper::game::{Verdict, judge};
 use clipper::settings::{self, Settings, log};
-use clipper::{M_SETTINGS, trash, trim_window, window};
+use clipper::{M_SETTINGS, library, trash, trim_window, window};
 use std::cell::RefCell;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -42,28 +42,7 @@ pub fn run() -> Result<()> {
             // Already running; whoever double-clicks then wants to see their clips.
             return trim_window::run(None);
         }
-        let inst = GetModuleHandleW(None)?;
-        let k = WNDCLASSW {
-            lpfnWndProc: Some(proc),
-            hInstance: inst.into(),
-            lpszClassName: w!("ClipperWatcher"),
-            ..Default::default()
-        };
-        RegisterClassW(&k);
-        let h = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            k.lpszClassName,
-            w!("Clipper"),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(k.hInstance),
-            None,
-        )?;
+        let h = window::create_hidden(w!("ClipperWatcher"), proc)?;
         // When the watcher stops, the recording stops too.
         let job = CreateJobObjectW(None, None)?;
         let mut j = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -72,7 +51,7 @@ pub fn run() -> Result<()> {
         W.set(Some(Watcher { window: h, job, game: None, failures: (0, 0, Instant::now()) }));
         let s = settings::load();
         log(format!("watcher started, key {}, clips in {}", s.key_name, s.folder.display()));
-        trash::clean_up();
+        clean_up();
         window::dark_menus();
         icon(h, NIM_ADD);
         SetWinEventHook(
@@ -140,6 +119,19 @@ fn stop_recorder() -> bool {
     }
 }
 
+/// Throw away what is too old. In the background, because the Recycle Bin can take its time.
+fn clean_up() {
+    std::thread::spawn(|| {
+        trash::clean_up();
+        let Ok(_sta) = init_sta() else { return };
+        let s = settings::load();
+        for p in library::old_clips(&s.folder, s.delete_after_days, SystemTime::now()) {
+            let result = if trash::recycle(&p) { "to the Recycle Bin" } else { "could not throw away" };
+            log(format!("older than {} days, {result}: {}", s.delete_after_days, p.display()));
+        }
+    });
+}
+
 fn look(w: &mut Watcher) {
     let settings: Settings = settings::load();
     unsafe {
@@ -167,7 +159,7 @@ fn look(w: &mut Watcher) {
         }
         match start(&["--record", &(h.0 as isize).to_string()]) {
             Ok(mut child) => {
-                trash::clean_up();
+                clean_up();
                 log(format!("game found: {} ({})", game.name, game.exe));
                 _ = AssignProcessToJobObject(w.job, HANDLE(child.as_raw_handle()));
                 w.game = Some(h);
@@ -223,9 +215,9 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             if let Ok(mut c) = c.try_borrow_mut()
                 && let Some(c) = c.as_mut()
             {
-                f(c)
+                f(c);
             }
-        })
+        });
     };
     unsafe {
         match m {
@@ -244,7 +236,8 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             }
             // The recording starts again with the new settings once the game is back in front.
             M_SETTINGS => {
-                if stop_recorder() {
+                clean_up();
+                if w.0 == 1 && stop_recorder() {
                     log("settings changed, starting the recording again");
                 }
             }

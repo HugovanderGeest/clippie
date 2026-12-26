@@ -1,9 +1,10 @@
 //! Flat drawing with plain Windows: rectangles and text, nothing else.
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::core::*;
 
-/// Everything is dark: one background, one surface on top of it, one color that stands out.
+/// Everything is dark: one background, one surface on top of it, one color that stands out (`accent`).
 pub const BACK: u32 = 0x14161b;
 pub const SURFACE: u32 = 0x262a33;
 pub const TEXT: u32 = 0xf2f3f5;
@@ -11,11 +12,59 @@ pub const MUTED: u32 = 0xa3aab8;
 /// For arrows you can't use right now.
 pub const FAINT: u32 = 0x4a505d;
 pub const WHITE: u32 = 0xffffff;
-pub const ACCENT: u32 = 0x3b5eee;
-/// The same blue, but light enough to read as text.
-pub const ACCENT_TEXT: u32 = 0x93a9ff;
 pub const RED: u32 = 0xc62f2f;
 pub const WARNING: u32 = 0xffb454;
+
+/// The colors to choose from for what stands out. The first one is the default.
+pub const COLORS: [(&str, u32); 7] = [
+    ("blue", 0x3b5eee),
+    ("purple", 0x7c4ddb),
+    ("pink", 0xc7367f),
+    ("red", 0xcc3636),
+    ("orange", 0xb8560f),
+    ("green", 0x23804a),
+    ("teal", 0x14798a),
+];
+
+static ACCENT: AtomicU32 = AtomicU32::new(COLORS[0].1);
+
+pub fn set_accent(rgb: u32) {
+    ACCENT.store(rgb, Relaxed);
+}
+
+/// The color of what is selected.
+pub fn accent() -> u32 {
+    ACCENT.load(Relaxed)
+}
+
+/// The same color, but light enough to read as text on the background.
+pub fn accent_text() -> u32 {
+    let channel = |shift: u32, part: u32| {
+        let c = accent() >> shift & 0xff;
+        (c + (255 - c) * part / 10) << shift
+    };
+    (0..=10)
+        .map(|part| channel(16, part) | channel(8, part) | channel(0, part))
+        .find(|c| contrast(*c, BACK) >= 7.0)
+        .unwrap_or(WHITE)
+}
+
+/// White or dark, whichever reads best on this color.
+pub fn text_on(rgb: u32) -> u32 {
+    if contrast(rgb, WHITE) >= 4.5 || contrast(rgb, WHITE) > contrast(rgb, BACK) { WHITE } else { BACK }
+}
+
+/// How well two colors stand apart: from 1 (the same) to 21 (black on white).
+fn contrast(a: u32, b: u32) -> f32 {
+    let light = |rgb: u32| {
+        [(16, 0.2126), (8, 0.7152), (0, 0.0722)].map(|(shift, share)| {
+            let c = (rgb >> shift & 0xff) as f32 / 255.0;
+            share * if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        })
+    };
+    let (a, b) = (light(a).iter().sum::<f32>() + 0.05, light(b).iter().sum::<f32>() + 0.05);
+    a.max(b) / a.min(b)
+}
 
 pub fn color(rgb: u32) -> COLORREF {
     COLORREF((rgb & 0xff) << 16 | rgb & 0xff00 | rgb >> 16)
@@ -123,6 +172,16 @@ impl Canvas {
 #[cfg(test)]
 mod test {
     use super::*;
+    #[test]
+    fn every_color_can_be_read() {
+        assert!((contrast(0x000000, WHITE) - 21.0).abs() < 0.01);
+        for (name, rgb) in COLORS.into_iter().chain([("black", 0), ("white", WHITE), ("yellow", 0xffff00)]) {
+            assert!(contrast(rgb, text_on(rgb)) >= 4.5, "{name}");
+            set_accent(rgb);
+            assert!(contrast(accent_text(), BACK) >= 7.0, "{name}");
+        }
+        set_accent(COLORS[0].1);
+    }
     #[test]
     fn empty_text_is_fine() {
         unsafe {
