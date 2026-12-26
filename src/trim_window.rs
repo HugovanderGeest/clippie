@@ -35,7 +35,7 @@ const FULL: f32 = W - 2.0 * MARGIN;
 const VIDEO_Y: f32 = 76.0;
 const VIDEO_MAX: f32 = 518.0;
 const LINE_H: f32 = 44.0;
-const ZOOM_H: f32 = 18.0;
+const ZOOM_H: f32 = 26.0;
 const GRIP: f32 = 12.0;
 const BUTTON_H: f32 = 48.0;
 
@@ -139,6 +139,24 @@ fn clock_text(t: i64) -> String {
 fn seconds(t: i64) -> String {
     let d = (t + SEC / 20) * 10 / SEC;
     if d % 10 == 0 { format!("{} seconds", d / 10) } else { format!("{}.{} seconds", d / 10, d % 10) }
+}
+
+/// How wide the grips of the zoom block are: there has to be something left between them.
+fn zoom_grip(width: f32) -> f32 {
+    GRIP.min(width / 3.0)
+}
+
+/// How long the zoom takes, next to the block or in it: the text, from where, how wide.
+fn zoom_label(a: f32, e: f32, length: i64) -> (String, (f32, f32), Align) {
+    const HINT_W: f32 = 340.0;
+    let hint = format!("Zoom: {}. Drag the ends to make it longer.", seconds(length));
+    if e + 12.0 + HINT_W <= W - MARGIN {
+        (hint, (e + 12.0, HINT_W), Align::Left)
+    } else if a - 12.0 - HINT_W >= MARGIN {
+        (hint, (a - 12.0 - HINT_W, HINT_W), Align::Right)
+    } else {
+        (format!("Zoom: {}", seconds(length)), (a + GRIP, e - a - 2.0 * GRIP), Align::Center)
+    }
 }
 
 impl Trimmer {
@@ -359,9 +377,10 @@ impl Trimmer {
     fn check_settings(&mut self) -> bool {
         let s = settings::load();
         self.max_mb = s.max_mb;
-        if s.color != accent() {
-            set_accent(s.color);
-            window::set_background(self.crop, s.color);
+        if s.color != palette().back {
+            set_color(s.color);
+            window::color_title_bar(self.window);
+            window::set_background(self.crop, palette().frame());
         }
         if s.folder == self.folder || self.busy {
             return false;
@@ -374,21 +393,20 @@ impl Trimmer {
     }
 
     fn draw(&self, dc: HDC, w: i32, h: i32) {
-        let v = Canvas::new(dc, w, h, SCALE.get());
-        v.fill(0.0, 0.0, W, self.height() + 2.0, BACK);
+        let (v, p) = (Canvas::new(dc, w, h, SCALE.get()), palette());
+        v.fill(0.0, 0.0, W, self.height() + 2.0, p.back);
         let icon = |k: Button, glyph: &str, on: bool| {
-            v.text(glyph, self.button(k), 16.0, Font::Icon, if on { TEXT } else { FAINT }, Align::Center);
+            v.text(glyph, self.button(k), 16.0, Font::Icon, if on { p.text } else { p.faint }, Align::Center);
         };
         icon(Button::Settings, "\u{e713}", true);
         let folder = if self.clips.is_empty() { "Open folder" } else { "Show in folder" };
-        v.text(folder, self.button(Button::Folder), 15.0, Font::Regular, MUTED, Align::Right);
+        v.text(folder, self.button(Button::Folder), 15.0, Font::Regular, p.muted, Align::Right);
         if self.clips.is_empty() {
             let y = (self.height() - 60.0) / 2.0;
             let title = if self.notice.is_some() { "No clips left" } else { "No clips yet" };
-            v.text(title, (0.0, y, W, 40.0), 28.0, Font::Bold, TEXT, Align::Center);
+            v.text(title, (0.0, y, W, 40.0), 28.0, Font::Bold, p.text, Align::Center);
             let hint = "Start a game and press F2. Your clip will show up here.";
-            let (t, rgb) =
-                self.notice.as_ref().map_or((hint, MUTED), |n| (n.0.as_str(), if n.1 { accent_text() } else { WARNING }));
+            let (t, rgb) = self.notice.as_ref().map_or((hint, p.muted), |n| (n.0.as_str(), if n.1 { p.good } else { p.warning }));
             v.text(t, (0.0, y + 44.0, W, 28.0), 17.0, Font::Regular, rgb, Align::Center);
             v.done();
             return;
@@ -397,42 +415,52 @@ impl Trimmer {
         icon(Button::Previous, "\u{e76b}", self.index > 0);
         icon(Button::Next, "\u{e76c}", self.index + 1 < self.clips.len());
         let name = self.clips[self.index].file_stem().unwrap_or_default().to_string_lossy().to_string();
-        v.text(&name, (MARGIN + 76.0, 24.0, 640.0, 36.0), 17.0, Font::Bold, TEXT, Align::Left);
+        v.text(&name, (MARGIN + 76.0, 24.0, 640.0, 36.0), 17.0, Font::Bold, p.text, Align::Left);
 
         // Timeline.
         let y = self.line_y();
         let (left, right) = (self.x_from(self.from), self.x_from(self.to));
-        v.fill(MARGIN, y, FULL, LINE_H, SURFACE);
-        v.fill(left, y, right - left, LINE_H, accent());
+        v.fill(MARGIN, y, FULL, LINE_H, p.surface);
+        v.fill(left, y, right - left, LINE_H, p.selection);
         for x in [left, right - GRIP] {
-            v.fill(x, y, GRIP, LINE_H, TEXT);
-            v.fill(x + GRIP / 2.0 - 1.0, y + 14.0, 2.0, LINE_H - 28.0, BACK);
+            v.fill(x, y, GRIP, LINE_H, p.text);
+            v.fill(x + GRIP / 2.0 - 1.0, y + 14.0, 2.0, LINE_H - 28.0, p.back);
         }
         if let Some(z) = self.zoom {
-            let (a, e) = (self.x_from(z.from), self.x_from(z.to));
-            v.fill(a, y + LINE_H + 8.0, e - a, ZOOM_H, TEXT);
-            v.text("Zoom", (a, y + LINE_H + 8.0, e - a, ZOOM_H), 12.0, Font::Bold, BACK, Align::Center);
+            // The same grips as above, so you can see that you can make it longer.
+            let (a, e, y) = (self.x_from(z.from), self.x_from(z.to), y + LINE_H + 8.0);
+            let grip = zoom_grip(e - a);
+            v.fill(a, y, e - a, ZOOM_H, p.selection);
+            for x in [a, e - grip] {
+                v.fill(x, y, grip, ZOOM_H, p.text);
+                v.fill(x + grip / 2.0 - 1.0, y + 8.0, 2.0, ZOOM_H - 16.0, p.back);
+            }
+            let (text, area, align) = zoom_label(a, e, z.to - z.from);
+            let rgb = if matches!(align, Align::Center) { text_on(p.selection) } else { p.muted };
+            v.text(&text, (area.0, y, area.1, ZOOM_H), 14.0, Font::Regular, rgb, align);
         }
         let x = self.x_from(self.now);
-        v.fill(x - 2.0, y - 6.0, 4.0, LINE_H + 12.0, BACK);
-        v.fill(x - 1.0, y - 6.0, 2.0, LINE_H + 12.0, WHITE);
+        v.fill(x - 2.0, y - 6.0, 4.0, LINE_H + 12.0, p.back);
+        v.fill(x - 1.0, y - 6.0, 2.0, LINE_H + 12.0, p.text);
 
         // Bottom: what is selected, and the buttons.
         let y = self.bottom_y();
-        v.text(&seconds(self.to - self.from), (MARGIN, y - 4.0, 380.0, 30.0), 22.0, Font::Bold, TEXT, Align::Left);
+        v.text(&seconds(self.to - self.from), (MARGIN, y - 4.0, 380.0, 30.0), 22.0, Font::Bold, p.text, Align::Left);
         let mb = self.mb();
         let (sub, rgb) = match (&self.notice, self.zoom, clip::needs_nitro(mb)) {
-            (Some((t, ok)), ..) => (t.clone(), if *ok { accent_text() } else { WARNING }),
-            (None, _, Some(nitro)) => (format!("About {mb:.0} MB: on Discord this needs {nitro}"), WARNING),
-            (None, Some(z), _) if self.now >= z.from && self.now <= z.to => ("Drag the frame, scroll to resize it".into(), MUTED),
-            (None, Some(_), _) => ("Click the zoom block to see the frame".into(), MUTED),
-            _ => (format!("{} to {}, about {mb:.0} MB", clock_text(self.from), clock_text(self.to)), MUTED),
+            (Some((t, ok)), ..) => (t.clone(), if *ok { p.good } else { p.warning }),
+            (None, _, Some(nitro)) => (format!("About {mb:.0} MB: on Discord this needs {nitro}"), p.warning),
+            (None, Some(z), _) if self.now >= z.from && self.now <= z.to => {
+                ("Drag the frame, scroll to resize it".into(), p.muted)
+            }
+            (None, Some(_), _) => ("Click the zoom block to see the frame".into(), p.muted),
+            _ => (format!("{} to {}, about {mb:.0} MB", clock_text(self.from), clock_text(self.to)), p.muted),
         };
         v.text(&sub, (MARGIN, y + 26.0, 380.0, 24.0), 15.0, Font::Regular, rgb, Align::Left);
         let button = |k: Button, t: &str, main: bool, font: Font| {
             let r = self.button(k);
-            v.fill(r.0, r.1, r.2, r.3, if main { accent() } else { SURFACE });
-            v.text(t, r, 16.0, font, if main { text_on(accent()) } else { TEXT }, Align::Center);
+            v.fill(r.0, r.1, r.2, r.3, if main { p.accent } else { p.surface });
+            v.text(t, r, 16.0, font, if main { p.on_accent } else { p.text }, Align::Center);
         };
         button(Button::Play, if self.playing() { "\u{e769}" } else { "\u{e768}" }, false, Font::Icon);
         button(Button::Zoom, if self.zoom.is_some() { "Remove zoom" } else { "Zoom in" }, false, Font::Bold);
@@ -498,9 +526,10 @@ impl Trimmer {
             && in_rect(p, (0.0, y + LINE_H + 4.0, W, ZOOM_H + 10.0))
         {
             let (a, e) = (self.x_from(z.from), self.x_from(z.to));
-            if (p.0 - a).abs() < 8.0 {
+            let grip = zoom_grip(e - a);
+            if p.0 > a - 10.0 && p.0 < a + grip {
                 return Drag::ZoomStart;
-            } else if (p.0 - e).abs() < 8.0 {
+            } else if p.0 > e - grip && p.0 < e + 10.0 {
                 return Drag::ZoomEnd;
             } else if p.0 > a && p.0 < e {
                 return Drag::ZoomWhole(t - z.from);
@@ -824,7 +853,7 @@ pub fn run(path: Option<PathBuf>) -> Result<()> {
         let _sta = init_sta()?;
         MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
         let settings = settings::load();
-        set_accent(settings.color);
+        set_color(settings.color);
         let mut clips = library::clips(&settings.folder);
         let mut index = 0;
         if let Some(p) = path {
@@ -835,7 +864,7 @@ pub fn run(path: Option<PathBuf>) -> Result<()> {
         }
         let h = window::create(CLASS, w!("Clipper"), proc)?;
         let inst = window::register(w!("ClipperVideo"), video_proc, HBRUSH::default())?;
-        window::register(CROP, crop_proc, CreateSolidBrush(color(accent())))?;
+        window::register(CROP, crop_proc, CreateSolidBrush(color(palette().frame())))?;
         let child = |ex: WINDOW_EX_STYLE, class: PCWSTR, style: WINDOW_STYLE| {
             CreateWindowExW(ex, class, None, style, 0, 0, 10, 10, Some(h), None, Some(inst), None)
         };
@@ -892,6 +921,16 @@ mod test {
         assert_eq!((index_without(1, 1, 3), index_without(3, 3, 3), index_without(0, 0, 0)), (1, 2, 0));
         // Browsed on while it was still saving: stay there.
         assert_eq!((index_without(0, 2, 3), index_without(2, 0, 3)), (1, 0));
+    }
+
+    #[test]
+    fn a_zoom_says_how_long_it_is() {
+        for (a, e) in [(40.0, 55.0), (500.0, 561.0), (899.0, 960.0), (330.0, 650.0), (40.0, 960.0)] {
+            let (text, (x, w), _) = zoom_label(a, e, 25 * SEC / 10);
+            assert!(text.starts_with("Zoom: 2.5 seconds"));
+            assert!(x >= MARGIN && x + w <= W - MARGIN && w > 200.0, "{a} {e}: {x} {w}");
+            assert!(zoom_grip(e - a) * 3.0 <= e - a);
+        }
     }
 
     #[test]

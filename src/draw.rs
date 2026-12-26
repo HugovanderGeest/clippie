@@ -4,54 +4,117 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::core::*;
 
-/// Everything is dark: one background, one surface on top of it, one color that stands out (`accent`).
-pub const BACK: u32 = 0x14161b;
-pub const SURFACE: u32 = 0x262a33;
-pub const TEXT: u32 = 0xf2f3f5;
-pub const MUTED: u32 = 0xa3aab8;
-/// For arrows you can't use right now.
-pub const FAINT: u32 = 0x4a505d;
-pub const WHITE: u32 = 0xffffff;
-pub const RED: u32 = 0xc62f2f;
-pub const WARNING: u32 = 0xffb454;
+/// Black, for text on a light color.
+const INK: u32 = 0x14161b;
+const WHITE: u32 = 0xffffff;
 
-/// The colors to choose from for what stands out. The first one is the default.
-pub const COLORS: [(&str, u32); 7] = [
-    ("blue", 0x3b5eee),
-    ("purple", 0x7c4ddb),
-    ("pink", 0xc7367f),
-    ("red", 0xcc3636),
-    ("orange", 0xb8560f),
-    ("green", 0x23804a),
-    ("teal", 0x14798a),
+/// The colors to choose from for the windows. The first one is the default.
+pub const COLORS: [(&str, u32); 8] = [
+    ("dark", 0x14161b),
+    ("blue", 0x2a4bd0),
+    ("purple", 0x6a3cc4),
+    ("pink", 0xb02a6e),
+    ("red", 0xb32a2a),
+    ("orange", 0xa04a0a),
+    ("green", 0x1c6b3d),
+    ("teal", 0x10667a),
 ];
 
-static ACCENT: AtomicU32 = AtomicU32::new(COLORS[0].1);
-
-pub fn set_accent(rgb: u32) {
-    ACCENT.store(rgb, Relaxed);
+/// Everything we draw with, worked out from the one color you pick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    /// The color you picked.
+    pub back: u32,
+    /// Buttons, and the part of the timeline that is not selected.
+    pub surface: u32,
+    pub text: u32,
+    pub muted: u32,
+    /// For arrows you can't use right now.
+    pub faint: u32,
+    /// What is selected, and the text on it.
+    pub accent: u32,
+    pub on_accent: u32,
+    /// The selected part of the timeline.
+    pub selection: u32,
+    /// Something that went well, and something to look out for.
+    pub good: u32,
+    pub warning: u32,
 }
 
-/// The color of what is selected.
-pub fn accent() -> u32 {
-    ACCENT.load(Relaxed)
+const DARK: Palette = Palette {
+    back: COLORS[0].1,
+    surface: 0x262a33,
+    text: 0xf2f3f5,
+    muted: 0xa3aab8,
+    faint: 0x4a505d,
+    accent: 0x3b5eee,
+    on_accent: WHITE,
+    selection: 0x3b5eee,
+    good: 0xa3b3f7,
+    warning: 0xffb454,
+};
+
+static COLOR: AtomicU32 = AtomicU32::new(DARK.back);
+
+pub fn set_color(rgb: u32) {
+    COLOR.store(rgb, Relaxed);
 }
 
-/// The same color, but light enough to read as text on the background.
-pub fn accent_text() -> u32 {
-    let channel = |shift: u32, part: u32| {
-        let c = accent() >> shift & 0xff;
-        (c + (255 - c) * part / 10) << shift
+pub fn palette() -> Palette {
+    Palette::of(COLOR.load(Relaxed))
+}
+
+impl Palette {
+    fn of(back: u32) -> Self {
+        if back == DARK.back {
+            return DARK;
+        }
+        let text = text_on(back);
+        let room = contrast(text, back);
+        let readable = |c: &u32| contrast(*c, back) >= room.min(4.5);
+        // Buttons: darker than a dark color, so the text on them only gets easier to read. Almost
+        // black can't get darker, and almost white can't get lighter.
+        let surface = match (room > 12.0, text == WHITE) {
+            (true, _) => mix(back, text, 0.1),
+            (false, true) => mix(back, 0, 0.28),
+            (false, false) => mix(back, WHITE, 0.4),
+        };
+        Self {
+            back,
+            surface,
+            text,
+            muted: [0.35, 0.3, 0.25, 0.2, 0.15, 0.1, 0.05].map(|s| mix(text, back, s)).into_iter().find(readable).unwrap_or(text),
+            faint: mix(text, back, 0.6),
+            accent: text,
+            on_accent: back,
+            selection: mix(back, text, 0.45),
+            good: text,
+            warning: [0xffb454, 0xffdc8c, 0xfff0c0, 0xa02c00, 0x5c1a00].into_iter().find(readable).unwrap_or(text),
+        }
+    }
+
+    /// For the zoom frame: that is on top of a game, and games are usually dark.
+    pub fn frame(&self) -> u32 {
+        if self.is_dark() { self.accent } else { self.back }
+    }
+
+    pub fn is_dark(&self) -> bool {
+        contrast(self.back, WHITE) > contrast(self.back, INK)
+    }
+}
+
+/// `a` with this share of `b` in it.
+fn mix(a: u32, b: u32, share: f32) -> u32 {
+    let channel = |shift: u32| {
+        let (a, b) = ((a >> shift & 0xff) as f32, (b >> shift & 0xff) as f32);
+        ((a + (b - a) * share).round() as u32) << shift
     };
-    (0..=10)
-        .map(|part| channel(16, part) | channel(8, part) | channel(0, part))
-        .find(|c| contrast(*c, BACK) >= 7.0)
-        .unwrap_or(WHITE)
+    channel(16) | channel(8) | channel(0)
 }
 
-/// White or dark, whichever reads best on this color.
+/// White or black, whichever reads best on this color.
 pub fn text_on(rgb: u32) -> u32 {
-    if contrast(rgb, WHITE) >= 4.5 || contrast(rgb, WHITE) > contrast(rgb, BACK) { WHITE } else { BACK }
+    if contrast(rgb, WHITE) >= 4.5 || contrast(rgb, WHITE) > contrast(rgb, INK) { WHITE } else { INK }
 }
 
 /// How well two colors stand apart: from 1 (the same) to 21 (black on white).
@@ -175,20 +238,42 @@ mod test {
     #[test]
     fn every_color_can_be_read() {
         assert!((contrast(0x000000, WHITE) - 21.0).abs() < 0.01);
-        for (name, rgb) in COLORS.into_iter().chain([("black", 0), ("white", WHITE), ("yellow", 0xffff00)]) {
-            assert!(contrast(rgb, text_on(rgb)) >= 4.5, "{name}");
-            set_accent(rgb);
-            assert!(contrast(accent_text(), BACK) >= 7.0, "{name}");
+        assert_eq!((mix(0x102030, 0x506070, 0.5), mix(0, WHITE, 1.0)), (0x304050, WHITE));
+        let own = [("black", 0), ("white", WHITE), ("yellow", 0xffff00), ("gray", 0x808080), ("sky", 0x3b9eee)];
+        for (name, rgb) in COLORS.into_iter().chain(own) {
+            let p = Palette::of(rgb);
+            // Between white and black there are a few colors where nothing gets to 4.5.
+            let least = if COLORS.contains(&(name, rgb)) { 4.5 } else { 4.0 };
+            for (what, c, back) in [
+                ("text", p.text, p.back),
+                ("button", p.text, p.surface),
+                ("muted", p.muted, p.back),
+                ("good", p.good, p.back),
+                ("warning", p.warning, p.back),
+                ("selected", p.on_accent, p.accent),
+            ] {
+                assert!(contrast(c, back) >= least, "{name}, {what}: {}", contrast(c, back));
+            }
+            assert!(contrast(p.frame(), 0x181818) >= 3.0, "{name}: frame {}", contrast(p.frame(), 0x181818));
+            assert!(contrast(p.surface, p.back) >= 1.15, "{name}: buttons {}", contrast(p.surface, p.back));
+            assert!(contrast(p.selection, p.surface) >= 2.0, "{name}: timeline {}", contrast(p.selection, p.surface));
+            assert!(contrast(p.accent, p.surface) >= 2.5, "{name}: selected {}", contrast(p.accent, p.surface));
         }
-        set_accent(COLORS[0].1);
+    }
+    #[test]
+    fn the_whole_window_gets_your_color() {
+        for (_, rgb) in COLORS {
+            assert_eq!(Palette::of(rgb).back, rgb);
+        }
+        assert!(Palette::of(COLORS[1].1).is_dark() && !Palette::of(0xffff00).is_dark());
     }
     #[test]
     fn empty_text_is_fine() {
         unsafe {
             let dc = CreateCompatibleDC(None);
             let v = Canvas::new(dc, 40, 40, 1.0);
-            v.text("", (0.0, 0.0, 40.0, 40.0), 14.0, Font::Regular, TEXT, Align::Left);
-            v.text("a", (0.0, 0.0, 40.0, 40.0), 14.0, Font::Regular, TEXT, Align::Left);
+            v.text("", (0.0, 0.0, 40.0, 40.0), 14.0, Font::Regular, WHITE, Align::Left);
+            v.text("a", (0.0, 0.0, 40.0, 40.0), 14.0, Font::Regular, WHITE, Align::Left);
             v.done();
             _ = DeleteDC(dc);
         }

@@ -25,7 +25,7 @@ pub struct Settings {
     pub delete_after_days: u32,
     pub extra: Vec<String>,
     pub never: Vec<String>,
-    /// The color that stands out, as 0xRRGGBB.
+    /// The color of the windows, as 0xRRGGBB.
     pub color: u32,
 }
 
@@ -70,7 +70,7 @@ delete_after_days = {}
 extra_games = {}
 never_record = {}
 
-# Color of what is selected: {}, or your own like #3b5eee
+# Color of the windows: {}, or your own like #3b5eee
 color = {}
 ",
             self.key_name,
@@ -257,7 +257,7 @@ mod test {
     }
     #[test]
     fn colors_by_name_or_number() {
-        assert_eq!(parse("color = Purple").color, COLORS[1].1);
+        assert_eq!(parse("color = Purple").color, COLORS[2].1);
         assert_eq!(parse("color = #FF8800").color, 0xff8800);
         for wrong in ["", "#ff", "#gg0000", "banana"] {
             assert_eq!(parse(&format!("color = {wrong}")).color, COLORS[0].1, "{wrong}");

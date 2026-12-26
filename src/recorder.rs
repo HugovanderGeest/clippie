@@ -48,7 +48,7 @@ pub fn run(hwnd: isize) -> Result<()> {
         let name = game::name_of(&path, &String::from_utf16_lossy(&t[..n]));
         MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
         let settings = settings::load();
-        draw::set_accent(settings.color);
+        draw::set_color(settings.color);
         let window = window::create_hidden(w!("ClipperRecorder"), proc)?;
         WINDOW.set(window);
         let request = Request {
@@ -181,7 +181,7 @@ fn show_result(o: &mut Recorder, saved: Option<Saved>) {
     let Some(Saved { seconds, clips, mb }) = saved else {
         return o.popup.show(o.game, "Could not save the clip", "See clipper.log for what went wrong", false);
     };
-    draw::set_accent(settings::load().color); // you may have picked another one by now
+    draw::set_color(settings::load().color); // you may have picked another one by now
     let title = if clips == 1 { "Clip saved".into() } else { format!("{clips} clips saved") };
     let sub = match clip::needs_nitro(mb) {
         None => format!("{seconds} seconds, ready to share"),

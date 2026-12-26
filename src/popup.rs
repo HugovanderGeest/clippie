@@ -23,19 +23,15 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let mut r = RECT::default();
                 _ = GetClientRect(h, &mut r);
                 let v = Canvas::new(dc, r.right, r.bottom, r.bottom as f32 / H);
+                let p = palette();
                 CONTENT.with_borrow(|(title, sub, ok)| {
-                    v.fill(0.0, 0.0, W, H, BACK);
-                    v.fill(0.0, 0.0, H, H, if *ok { accent() } else { RED });
-                    v.text(
-                        if *ok { "\u{e73e}" } else { "\u{e711}" },
-                        (0.0, 0.0, H, H),
-                        28.0,
-                        Font::Icon,
-                        text_on(if *ok { accent() } else { RED }),
-                        Align::Center,
-                    );
-                    v.text(title, (H + 18.0, 13.0, W - H - 28.0, 26.0), 18.0, Font::Bold, TEXT, Align::Left);
-                    v.text(sub, (H + 18.0, 39.0, W - H - 28.0, 22.0), 14.0, Font::Regular, MUTED, Align::Left);
+                    let (mark, square, front) =
+                        if *ok { ("\u{e73e}", p.accent, p.on_accent) } else { ("\u{e711}", p.warning, text_on(p.warning)) };
+                    v.fill(0.0, 0.0, W, H, p.back);
+                    v.fill(0.0, 0.0, H, H, square);
+                    v.text(mark, (0.0, 0.0, H, H), 28.0, Font::Icon, front, Align::Center);
+                    v.text(title, (H + 18.0, 13.0, W - H - 28.0, 26.0), 18.0, Font::Bold, p.text, Align::Left);
+                    v.text(sub, (H + 18.0, 39.0, W - H - 28.0, 22.0), 14.0, Font::Regular, p.muted, Align::Left);
                 });
                 v.done();
                 _ = EndPaint(h, &ps);

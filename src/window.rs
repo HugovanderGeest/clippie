@@ -1,5 +1,5 @@
-//! What the windows have in common: dark, flat and in the middle of the screen.
-use crate::draw::{BACK, color};
+//! What the windows have in common: flat, one color and in the middle of the screen.
+use crate::draw::{color, palette};
 use std::cell::Cell;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -70,7 +70,7 @@ pub fn create_hidden(class: PCWSTR, proc: Proc) -> Result<HWND> {
 /// A normal window that is not visible yet, with a title bar in the color of the window itself.
 pub fn create(class: PCWSTR, title: PCWSTR, proc: Proc) -> Result<HWND> {
     unsafe {
-        let inst = register(class, proc, CreateSolidBrush(color(BACK)))?;
+        let inst = register(class, proc, HBRUSH::default())?;
         let h = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
@@ -86,9 +86,18 @@ pub fn create(class: PCWSTR, title: PCWSTR, proc: Proc) -> Result<HWND> {
             None,
         )?;
         SCALE.set(GetDpiForWindow(h) as f32 / 96.0);
-        _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &1i32 as *const _ as _, 4);
-        _ = DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR, &color(BACK) as *const _ as _, 4);
+        color_title_bar(h);
         Ok(h)
+    }
+}
+
+/// The title bar in the color of the window.
+pub fn color_title_bar(h: HWND) {
+    let p = palette();
+    unsafe {
+        _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &i32::from(p.is_dark()) as *const _ as _, 4);
+        _ = DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR, &color(p.back) as *const _ as _, 4);
+        _ = DwmSetWindowAttribute(h, DWMWA_TEXT_COLOR, &color(p.text) as *const _ as _, 4);
     }
 }
 

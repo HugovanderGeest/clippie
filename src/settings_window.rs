@@ -168,7 +168,7 @@ impl Window {
 
     /// Work out what follows from the settings.
     fn settings_are_in(&mut self) {
-        set_accent(self.settings.color);
+        set_color(self.settings.color);
         let s = &self.settings;
         self.old_clips = library::old_clips(&s.folder, s.delete_after_days, SystemTime::now()).len();
     }
@@ -314,8 +314,8 @@ impl Window {
     }
 
     fn draw(&self, dc: HDC, w: i32, h: i32) {
-        let v = Canvas::new(dc, w, h, SCALE.get());
-        v.fill(0.0, 0.0, W + 1.0, H + 1.0, BACK);
+        let (v, p) = (Canvas::new(dc, w, h, SCALE.get()), palette());
+        v.fill(0.0, 0.0, W + 1.0, H + 1.0, p.back);
         let line = |t: &str, x: f32, y: f32, w: f32, rgb: u32| {
             v.text(t, (x, y, w, HINT_H), 15.0, Font::Regular, rgb, Align::Left);
         };
@@ -333,46 +333,48 @@ impl Window {
             ("Also record", RIGHT, EXTRA_Y),
             ("Never record", RIGHT, NEVER_Y),
         ] {
-            line(t, x, y, COLUMN, TEXT);
+            line(t, x, y, COLUMN, p.text);
         }
         for i in self.items() {
-            let back = match i.action {
-                Action::Color(rgb) => rgb,
-                _ if i.on => accent(),
-                _ => SURFACE,
-            };
-            let front = if back == SURFACE { TEXT } else { text_on(back) };
             let r = i.rect;
+            let (back, front) = if i.on { (p.accent, p.on_accent) } else { (p.surface, p.text) };
             v.fill(r.0, r.1, r.2, r.3, back);
-            if let (Action::Color(_), true) = (i.action, i.on) {
-                v.text("\u{e73e}", r, 18.0, Font::Icon, front, Align::Center);
+            if let Action::Color(rgb) = i.action {
+                // The one you picked looks just like the window, so it keeps an edge.
+                let edge = if i.on { 3.0 } else { 0.0 };
+                v.fill(r.0 + edge, r.1 + edge, r.2 - 2.0 * edge, r.3 - 2.0 * edge, rgb);
+                if i.on {
+                    v.text("\u{e73e}", r, 18.0, Font::Icon, text_on(rgb), Align::Center);
+                }
             }
             v.text(&i.label, (r.0 + 6.0, r.1, r.2 - 12.0, r.3), 15.0, Font::Bold, front, Align::Center);
         }
 
         // Below or next to the buttons: what it means.
         let below = |y: f32| y + NAME_H + BUTTON_H + 4.0;
-        let tone = |warning: bool| if warning { WARNING } else { MUTED };
-        let hint = "F1 to F24, Insert, Home, End, PageUp, PageDown or Pause";
-        v.text(hint, (LEFT + 136.0, KEY_Y + NAME_H, COLUMN - 136.0, BUTTON_H), 14.0, Font::Regular, MUTED, Align::Left);
+        let tone = |warning: bool| if warning { p.warning } else { p.muted };
+        let hint = "Any F key, Insert, Home, End, PageUp, PageDown, Pause";
+        v.text(hint, (LEFT + 136.0, KEY_Y + NAME_H, COLUMN - 136.0, BUTTON_H), 14.0, Font::Regular, p.muted, Align::Left);
         for (n, (t, warning)) in self.forecast().into_iter().enumerate() {
             line(&t, LEFT, below(LIMIT_Y) + n as f32 * HINT_H, COLUMN, tone(warning));
         }
-        line(&self.sound_hint(), RIGHT, below(SOUND_Y), COLUMN, MUTED);
+        line(&self.sound_hint(), RIGHT, below(SOUND_Y), COLUMN, p.muted);
         let (t, warning) = self.delete_hint();
         line(&t, RIGHT, below(DELETE_Y), COLUMN, tone(warning));
-        line(&self.settings.folder.display().to_string(), RIGHT, FOLDER_Y + HINT_H, COLUMN - 116.0, MUTED);
+        line(&self.settings.folder.display().to_string(), RIGHT, FOLDER_Y + HINT_H, COLUMN - 116.0, p.muted);
         for (y, list, empty) in
             [(EXTRA_Y, List::Extra, "Games Clipper does not recognize"), (NEVER_Y, List::Never, "Programs to leave alone")]
         {
             match self.list(list).join(", ") {
-                names if names.is_empty() => line(empty, RIGHT, y + HINT_H, COLUMN - 116.0, MUTED),
-                names => line(&names, RIGHT, y + HINT_H, COLUMN - 200.0, MUTED),
+                names if names.is_empty() => line(empty, RIGHT, y + HINT_H, COLUMN - 116.0, p.muted),
+                names => line(&names, RIGHT, y + HINT_H, COLUMN - 200.0, p.muted),
             }
         }
         match self.error {
-            Some(e) => line(e, LEFT, FOOT_Y, W - 2.0 * MARGIN, WARNING),
-            None => line("Saved right away. Counts as soon as you go back to your game.", LEFT, FOOT_Y, W - 2.0 * MARGIN, MUTED),
+            Some(e) => line(e, LEFT, FOOT_Y, W - 2.0 * MARGIN, p.warning),
+            None => {
+                line("Saved right away. Counts as soon as you go back to your game.", LEFT, FOOT_Y, W - 2.0 * MARGIN, p.muted)
+            }
         }
         v.done();
     }
@@ -404,7 +406,7 @@ fn pick(h: HWND, folder: bool, start: &Path) -> Option<PathBuf> {
 
 /// The Windows dialog to pick a color.
 fn pick_color(h: HWND, now: u32) -> Option<u32> {
-    let mut own = [color(SURFACE); 16];
+    let mut own = [color(palette().surface); 16];
     let mut c = CHOOSECOLORW {
         lStructSize: size_of::<CHOOSECOLORW>() as u32,
         hwndOwner: h,
@@ -415,6 +417,12 @@ fn pick_color(h: HWND, now: u32) -> Option<u32> {
     };
     // Swapping red and blue works the same in both directions.
     unsafe { ChooseColorW(&mut c) }.as_bool().then(|| color(c.rgbResult.0).0)
+}
+
+/// After anything that may have changed: the color counts for the title bar too.
+fn refresh(h: HWND) {
+    window::color_title_bar(h);
+    window::repaint(h);
 }
 
 /// Can we put clips here?
@@ -476,7 +484,7 @@ fn act(h: HWND, action: Action) {
         Action::Limit(v) => change(&|s| s.max_mb = v),
         Action::Color(v) => change(&|s| s.color = v),
         Action::OtherColor => {
-            if let Some(v) = pick_color(h, accent()) {
+            if let Some(v) = pick_color(h, palette().back) {
                 change(&|s| s.color = v);
             }
         }
@@ -529,7 +537,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                     Some(a) => act(h, a),
                     None => _ = with_window(|w| w.waiting_for_key = false),
                 }
-                window::repaint(h);
+                refresh(h);
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let code = w.0 as u32;
@@ -560,7 +568,7 @@ extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             WM_ACTIVATE => {
                 let away = w.0 & 0xffff == 0;
                 with_window(|w| if away { w.pass_on() } else { w.read_again() });
-                window::repaint(h);
+                refresh(h);
             }
             WM_DESTROY => {
                 with_window(Window::pass_on);
@@ -581,6 +589,7 @@ pub fn run() -> Result<()> {
     let h = window::create(CLASS, w!("Clipper settings"), proc)?;
     let r = window::screen_of(h).rcMonitor;
     WINDOW.set(Some(Window::new(settings::load(), (r.right - r.left, r.bottom - r.top))));
+    window::color_title_bar(h);
     window::resize(h, W, H);
     window::show_centered(h);
     window::handle_messages();

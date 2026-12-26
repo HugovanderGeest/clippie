@@ -10,7 +10,7 @@ I made this because existing clip programs do far more than I need, and run like
 - Saves the last 30 seconds with F2, at 60 frames per second and always under 20 MB. You can change all of that.
 - Records all the audio of your PC, even when it is spread over several devices like with a GoXLR, plus your microphone. Or only the game, only Discord, or each in a clip of its own.
 - Shows a message over your game without pulling you out of it.
-- Has a window to shorten a clip and zoom in on something. One button puts the result on your clipboard, ready to paste in Discord or WhatsApp.
+- Has a window to shorten a clip and zoom in on something, for as long as you want. One button puts the result on your clipboard, ready to paste in Discord or WhatsApp.
 - Can delete the clip right after copying, and throw away old clips by itself, so your disk does not fill up.
 - Handles HDR screens: the clip gets normal colors and is not too bright.
 
@@ -49,7 +49,7 @@ Right-click the icon next to the clock and pick Settings.
 | Resolution | 720p, 1080p or 1440p |
 | Frame rate | 30 or 60 fps |
 | Discord limit | 20 MB (free), 50 MB (Nitro Basic) or 500 MB (Nitro) |
-| Color | of everything that is selected: seven to choose from, or your own |
+| Color | of all windows and the message in your game: dark, seven colors, or your own |
 | Sound | everything, game, game + Discord, Discord, or two clips |
 | Microphone | automatic, off, or one you pick |
 | Save clips in | any folder |
