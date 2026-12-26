@@ -1,30 +1,54 @@
-//! Een clip wegschrijven als mp4: het beeld gaat er ongewijzigd in, het geluid wordt nu pas AAC.
-use crate::geluid::HZ;
-use crate::opname::{FPS, Greep, beeldkenmerken};
-use crate::tijd::SEC;
+//! Write a clip as mp4: the picture goes in untouched, the audio only becomes AAC now.
+use crate::audio::HZ;
+use crate::capture::{Format, Snapshot, video_attributes};
+use crate::clock::SEC;
 use std::path::Path;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::*;
 
-/// Ruimte voor geluid. AAC in Windows kent 96, 128, 160 en 192 kbit/s.
-pub const GELUID_BPS: u32 = 160_000;
+/// Room for audio. AAC in Windows knows 96, 128, 160 and 192 kbit/s.
+pub const AUDIO_BPS: u32 = 160_000;
 
-/// Hoeveel bit per seconde er voor beeld is als `seconden` in `max_mb` moet passen.
-pub fn beeld_budget(max_mb: f64, seconden: i64) -> u32 {
-    // Een clip begint op een sleutelbeeld en kan dus ruim een seconde langer zijn. 5% is marge.
-    let totaal = max_mb * 1e6 * 8.0 * 0.95 / (seconden as f64 + 1.3);
-    (totaal - GELUID_BPS as f64).max(300_000.0) as u32
+/// How many bits per second are left for the picture if `seconds` has to fit in `max_mb`.
+pub fn video_budget(max_mb: f64, seconds: i64) -> u32 {
+    // A clip starts on a keyframe, so it can be over a second longer. 5% is margin.
+    let total = max_mb * 1e6 * 8.0 * 0.95 / (seconds as f64 + 1.3);
+    (total - AUDIO_BPS as f64).max(300_000.0) as u32
 }
 
-/// Hoeveel bytes beeld er in een clip mogen.
-pub fn beeld_bytes(max_mb: f64, seconden: i64) -> usize {
-    (max_mb * 1e6 * 0.98 - (seconden + 2) as f64 * GELUID_BPS as f64 / 8.0) as usize
+/// The largest file Discord accepts, in MB, per kind of account.
+pub const DISCORD: [(&str, f64); 3] = [("Free", 20.0), ("Nitro Basic", 50.0), ("Nitro", 500.0)];
+
+/// The Nitro someone needs to share this many MB on Discord. None: it is fine without.
+pub fn needs_nitro(mb: f64) -> Option<&'static str> {
+    if mb <= DISCORD[0].1 { None } else { Some(if mb <= DISCORD[1].1 { DISCORD[1].0 } else { DISCORD[2].0 }) }
 }
 
-/// Pc-geluid (stereo) en microfoon (mono) samen, met zachte begrenzing in plaats van kraken.
-pub fn meng(pc: &[i16], mic: &[i16]) -> Vec<i16> {
-    const KNIE: f32 = 26_000.0;
-    const RUIMTE: f32 = 32_767.0 - KNIE;
+/// What a clip will be like with these settings.
+#[derive(Debug, PartialEq)]
+pub struct Forecast {
+    pub mb: f64,
+    /// Too few bits for this many pixels: fast scenes turn into blocks.
+    pub blurry: bool,
+}
+
+pub fn forecast(max_mb: f64, seconds: i64, format: Format) -> Forecast {
+    let f = format.with_budget(video_budget(max_mb, seconds));
+    Forecast {
+        mb: (f.bitrate + AUDIO_BPS) as f64 / 8.0 * (seconds as f64 + 0.5) / 1e6,
+        blurry: (f.bitrate as f64) < f.pixels_per_second() * 0.04,
+    }
+}
+
+/// How many bytes of picture a clip may hold.
+pub fn video_bytes(max_mb: f64, seconds: i64) -> usize {
+    (max_mb * 1e6 * 0.98 - (seconds + 2) as f64 * AUDIO_BPS as f64 / 8.0) as usize
+}
+
+/// PC audio (stereo) and microphone (mono) together, with soft limiting instead of crackling.
+pub fn mix(pc: &[i16], mic: &[i16]) -> Vec<i16> {
+    const KNEE: f32 = 26_000.0;
+    const ROOM: f32 = 32_767.0 - KNEE;
     pc.as_chunks::<2>()
         .0
         .iter()
@@ -33,17 +57,13 @@ pub fn meng(pc: &[i16], mic: &[i16]) -> Vec<i16> {
             let m = mic.get(i).copied().unwrap_or(0) as i32;
             [s[0], s[1]].map(|v| {
                 let v = (v as i32 + m) as f32;
-                if v.abs() <= KNIE {
-                    v as i16
-                } else {
-                    (v.signum() * (KNIE + RUIMTE * ((v.abs() - KNIE) / RUIMTE).tanh())) as i16
-                }
+                if v.abs() <= KNEE { v as i16 } else { (v.signum() * (KNEE + ROOM * ((v.abs() - KNEE) / ROOM).tanh())) as i16 }
             })
         })
         .collect()
 }
 
-fn monster(data: &[u8], tijd: i64, duur: i64) -> Result<IMFSample> {
+fn sample(data: &[u8], time: i64, duration: i64) -> Result<IMFSample> {
     unsafe {
         let b = MFCreateMemoryBuffer(data.len() as u32)?;
         let mut p = std::ptr::null_mut();
@@ -53,48 +73,48 @@ fn monster(data: &[u8], tijd: i64, duur: i64) -> Result<IMFSample> {
         b.SetCurrentLength(data.len() as u32)?;
         let s = MFCreateSample()?;
         s.AddBuffer(&b)?;
-        s.SetSampleTime(tijd)?;
-        s.SetSampleDuration(duur)?;
+        s.SetSampleTime(time)?;
+        s.SetSampleDuration(duration)?;
         Ok(s)
     }
 }
 
-/// Het geluid bij een clip.
-pub enum Klank<'a> {
-    /// Stereo, begint op hetzelfde moment als het eerste beeldje.
+/// The audio that goes with a clip.
+pub enum Audio<'a> {
+    /// Stereo, starts at the same moment as the first frame.
     Pcm(&'a [i16]),
-    /// Al gecodeerd: het type en de blokjes, met tijden vanaf het begin van de clip.
+    /// Already encoded: the type and the samples, timed from the start of the clip.
     Aac(Option<IMFMediaType>, Vec<IMFSample>),
 }
 
-/// Open een mp4 om te schrijven. Afsluiten met `sluit`.
-fn open(doel: &Path) -> Result<IMFSinkWriter> {
+/// Open an mp4 for writing. Finish it with `close`.
+fn open(target: &Path) -> Result<IMFSinkWriter> {
     unsafe {
         let mut a = None;
         MFCreateAttributes(&mut a, 2)?;
         let a = a.unwrap();
         a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
         a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-        MFCreateSinkWriterFromURL(&HSTRING::from(doel.with_extension("ruw").as_path()), None, &a)
+        MFCreateSinkWriterFromURL(&HSTRING::from(target.with_extension("tmp").as_path()), None, &a)
     }
 }
 
-/// Pas als alles klopt krijgt het bestand zijn echte naam, dus een halve clip bestaat niet.
-fn sluit(w: IMFSinkWriter, doel: &Path) -> Result<()> {
+/// The file only gets its real name once everything is right, so half a clip never exists.
+fn finish(w: IMFSinkWriter, target: &Path) -> Result<()> {
     unsafe { w.Finalize()? };
     drop(w);
-    let ruw = doel.with_extension("ruw");
-    let d = std::fs::read(&ruw);
-    _ = std::fs::remove_file(&ruw);
-    std::fs::write(doel, inhoud_vooraan(d?))?;
+    let tmp = target.with_extension("tmp");
+    let d = std::fs::read(&tmp);
+    _ = std::fs::remove_file(&tmp);
+    std::fs::write(target, moov_first(d?))?;
     Ok(())
 }
 
-fn audiotype(soort: &GUID, bytes_per_sec: u32) -> Result<IMFMediaType> {
+fn audio_type(kind: &GUID, bytes_per_sec: u32) -> Result<IMFMediaType> {
     unsafe {
         let t = MFCreateMediaType()?;
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-        t.SetGUID(&MF_MT_SUBTYPE, soort)?;
+        t.SetGUID(&MF_MT_SUBTYPE, kind)?;
         t.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, HZ as u32)?;
         t.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, 2)?;
         t.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
@@ -103,99 +123,99 @@ fn audiotype(soort: &GUID, bytes_per_sec: u32) -> Result<IMFMediaType> {
     }
 }
 
-pub fn schrijf(doel: &Path, g: &Greep, klank: Klank) -> Result<()> {
+pub fn write(target: &Path, g: &Snapshot, audio: Audio) -> Result<()> {
     unsafe {
-        let w = open(doel)?;
+        let w = open(target)?;
         let v = MFCreateMediaType()?;
         v.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         v.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-        beeldkenmerken(&v, (g.breed, g.hoog), g.bitrate)?;
-        v.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &g.kop)?;
-        let vs = w.AddStream(&v)?;
-        w.SetInputMediaType(vs, &v, None)?;
+        video_attributes(&v, g.format)?;
+        v.SetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &g.header)?;
+        let video_stream = w.AddStream(&v)?;
+        w.SetInputMediaType(video_stream, &v, None)?;
 
-        let mut gs = None;
-        let mut geluid: Vec<IMFSample> = vec![];
-        match klank {
-            Klank::Pcm(pcm) => {
-                let rauw = audiotype(&MFAudioFormat_PCM, HZ as u32 * 4)?;
-                rauw.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
-                let s = w.AddStream(&audiotype(&MFAudioFormat_AAC, GELUID_BPS / 8)?)?;
-                w.SetInputMediaType(s, &rauw, None)?;
-                gs = Some(s);
-                for (n, blok) in pcm.chunks(HZ as usize / 10 * 2).enumerate() {
-                    let bytes = std::slice::from_raw_parts(blok.as_ptr() as *const u8, size_of_val(blok));
-                    geluid.push(monster(bytes, n as i64 * SEC / 10, blok.len() as i64 / 2 * SEC / HZ)?);
+        let mut audio_stream = None;
+        let mut samples: Vec<IMFSample> = vec![];
+        match audio {
+            Audio::Pcm(pcm) => {
+                let raw = audio_type(&MFAudioFormat_PCM, HZ as u32 * 4)?;
+                raw.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, 4)?;
+                let s = w.AddStream(&audio_type(&MFAudioFormat_AAC, AUDIO_BPS / 8)?)?;
+                w.SetInputMediaType(s, &raw, None)?;
+                audio_stream = Some(s);
+                for (n, block) in pcm.chunks(HZ as usize / 10 * 2).enumerate() {
+                    let bytes = std::slice::from_raw_parts(block.as_ptr() as *const u8, size_of_val(block));
+                    samples.push(sample(bytes, n as i64 * SEC / 10, block.len() as i64 / 2 * SEC / HZ)?);
                 }
             }
-            Klank::Aac(Some(t), blokjes) => {
+            Audio::Aac(Some(t), encoded) => {
                 let s = w.AddStream(&t)?;
                 w.SetInputMediaType(s, &t, None)?;
-                gs = Some(s);
-                geluid = blokjes;
+                audio_stream = Some(s);
+                samples = encoded;
             }
-            Klank::Aac(None, _) => {}
+            Audio::Aac(None, _) => {}
         }
         w.BeginWriting()?;
 
-        let begin = g.pakketten[0].tijd;
-        let mut geluid = geluid.into_iter().peekable();
-        for (i, p) in g.pakketten.iter().enumerate() {
-            let t = p.tijd - begin;
-            // Geluid steeds net voor het beeld uit, anders houdt Windows alles in het geheugen.
-            while let Some(s) = geluid.next_if(|s| s.GetSampleTime().unwrap_or(0) <= t) {
-                w.WriteSample(gs.unwrap_or(0), &s)?;
+        let begin = g.packets[0].time;
+        let mut samples = samples.into_iter().peekable();
+        for (i, p) in g.packets.iter().enumerate() {
+            let t = p.time - begin;
+            // Keep the audio just ahead of the picture, otherwise Windows holds everything in memory.
+            while let Some(s) = samples.next_if(|s| s.GetSampleTime().unwrap_or(0) <= t) {
+                w.WriteSample(audio_stream.unwrap_or(0), &s)?;
             }
-            let duur = g.pakketten.get(i + 1).map_or(SEC / FPS as i64, |v| v.tijd - p.tijd);
-            let s = monster(&p.data, t, duur)?;
-            s.SetUINT32(&MFSampleExtension_CleanPoint, p.sleutel as u32)?;
-            w.WriteSample(vs, &s)?;
+            let duration = g.packets.get(i + 1).map_or(g.format.slot(), |v| v.time - p.time);
+            let s = sample(&p.data, t, duration)?;
+            s.SetUINT32(&MFSampleExtension_CleanPoint, p.keyframe as u32)?;
+            w.WriteSample(video_stream, &s)?;
         }
-        for s in geluid {
-            w.WriteSample(gs.unwrap_or(0), &s)?;
+        for s in samples {
+            w.WriteSample(audio_stream.unwrap_or(0), &s)?;
         }
-        sluit(w, doel)
+        finish(w, target)
     }
 }
 
-/// Zet de inhoudsopgave (moov) voor het beeld (mdat), zodat een clip in Discord meteen begint te
-/// spelen. Windows heeft hier een optie voor, maar die levert op deze bouw kapotte bestanden op.
-fn inhoud_vooraan(d: Vec<u8>) -> Vec<u8> {
-    let vakken = |van: usize, tot: usize| {
-        let mut uit = vec![];
-        let mut i = van;
-        while i + 8 <= tot {
+/// Put the table of contents (moov) before the picture (mdat), so a clip starts playing right away
+/// in Discord. Windows has an option for this, but on this build it produces broken files.
+fn moov_first(d: Vec<u8>) -> Vec<u8> {
+    let boxes = |from: usize, to: usize| {
+        let mut out = vec![];
+        let mut i = from;
+        while i + 8 <= to {
             let mut n = u32::from_be_bytes(d[i..i + 4].try_into().unwrap()) as usize;
-            if n == 1 && i + 16 <= tot {
+            if n == 1 && i + 16 <= to {
                 n = u64::from_be_bytes(d[i + 8..i + 16].try_into().unwrap()) as usize;
             }
-            if n < 8 || i + n > tot {
+            if n < 8 || i + n > to {
                 return None;
             }
-            uit.push((<[u8; 4]>::try_from(&d[i + 4..i + 8]).unwrap(), i, n));
+            out.push((<[u8; 4]>::try_from(&d[i + 4..i + 8]).unwrap(), i, n));
             i += n;
         }
-        Some(uit)
+        Some(out)
     };
-    let Some(top) = vakken(0, d.len()) else { return d };
-    let zoek = |s: &[u8; 4]| top.iter().find(|v| &v.0 == s).copied();
-    let (Some((_, m, mn)), Some((_, data, _))) = (zoek(b"moov"), zoek(b"mdat")) else { return d };
+    let Some(top) = boxes(0, d.len()) else { return d };
+    let seek = |s: &[u8; 4]| top.iter().find(|v| &v.0 == s).copied();
+    let (Some((_, m, mn)), Some((_, data, _))) = (seek(b"moov"), seek(b"mdat")) else { return d };
     if m < data {
         return d;
     }
-    // De moov schuift voor de data, dus elk verwijzend adres schuift precies zijn lengte op.
+    // The moov moves in front of the data, so every address in it shifts by exactly its length.
     let mut moov = d[m..m + mn].to_vec();
     let mut open = vec![(m + 8, m + mn)];
-    while let Some((van, tot)) = open.pop() {
-        let Some(binnen) = vakken(van, tot) else { return d };
-        for (soort, i, n) in binnen {
-            match &soort {
+    while let Some((from, to)) = open.pop() {
+        let Some(inner) = boxes(from, to) else { return d };
+        for (kind, i, n) in inner {
+            match &kind {
                 b"trak" | b"mdia" | b"minf" | b"stbl" => open.push((i + 8, i + n)),
                 b"stco" | b"co64" => {
-                    let breed = if &soort == b"stco" { 4 } else { 8 };
-                    for vak in moov[i - m + 16..i - m + n].chunks_exact_mut(breed) {
-                        let oud = vak.iter().fold(0u64, |a, b| a << 8 | *b as u64);
-                        vak.copy_from_slice(&(oud + mn as u64).to_be_bytes()[8 - breed..]);
+                    let width = if &kind == b"stco" { 4 } else { 8 };
+                    for rect in moov[i - m + 16..i - m + n].chunks_exact_mut(width) {
+                        let old = rect.iter().fold(0u64, |a, b| a << 8 | *b as u64);
+                        rect.copy_from_slice(&(old + mn as u64).to_be_bytes()[8 - width..]);
                     }
                 }
                 _ => {}
@@ -203,4 +223,27 @@ fn inhoud_vooraan(d: Vec<u8>) -> Vec<u8> {
         }
     }
     [&d[..data], &moov, &d[data..m], &d[m + mn..]].concat()
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    fn at(height: u32, fps: u32, max_mb: f64) -> Forecast {
+        forecast(max_mb, 30, Format { width: height * 16 / 9, height, fps, bitrate: 0 })
+    }
+    #[test]
+    fn free_discord_wants_720p_or_30_frames() {
+        assert!(!at(720, 60, 20.0).blurry);
+        assert!(!at(1080, 30, 20.0).blurry);
+        assert!(at(1080, 60, 20.0).blurry);
+        assert!(!at(1080, 60, 50.0).blurry);
+        assert!(at(720, 60, 20.0).mb <= 20.0);
+    }
+    #[test]
+    fn warns_only_when_free_is_too_small() {
+        assert_eq!(needs_nitro(19.9), None);
+        assert_eq!(needs_nitro(at(1080, 60, 50.0).mb), Some("Nitro Basic"));
+        assert_eq!(needs_nitro(at(1080, 60, 500.0).mb), Some("Nitro"));
+        assert_eq!(needs_nitro(at(720, 30, 500.0).mb), None); // small enough by itself
+    }
 }

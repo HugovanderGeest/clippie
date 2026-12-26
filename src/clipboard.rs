@@ -1,4 +1,4 @@
-//! Een clip op het klembord zetten.
+//! Put a clip on the clipboard.
 use std::path::Path;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::*;
@@ -7,18 +7,18 @@ use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::UI::Shell::*;
 use windows::core::*;
 
-/// Zet een bestand op het klembord, precies zoals Ctrl+C in Verkenner.
-pub fn zet(h: HWND, pad: &Path) -> Result<()> {
-    let tekst: Vec<u16> = pad.to_string_lossy().encode_utf16().chain([0, 0]).collect();
+/// Put a file on the clipboard, exactly like Ctrl+C in Explorer.
+pub fn put(h: HWND, path: &Path) -> Result<()> {
+    let text: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0, 0]).collect();
     unsafe {
-        let kop = size_of::<DROPFILES>();
-        let g = GlobalAlloc(GMEM_MOVEABLE, kop + tekst.len() * 2)?;
+        let header = size_of::<DROPFILES>();
+        let g = GlobalAlloc(GMEM_MOVEABLE, header + text.len() * 2)?;
         let p = GlobalLock(g) as *mut u8;
-        let d = DROPFILES { pFiles: kop as u32, fWide: true.into(), ..Default::default() };
-        std::ptr::copy_nonoverlapping(&d as *const _ as *const u8, p, kop);
-        std::ptr::copy_nonoverlapping(tekst.as_ptr() as *const u8, p.add(kop), tekst.len() * 2);
+        let d = DROPFILES { pFiles: header as u32, fWide: true.into(), ..Default::default() };
+        std::ptr::copy_nonoverlapping(&d as *const _ as *const u8, p, header);
+        std::ptr::copy_nonoverlapping(text.as_ptr() as *const u8, p.add(header), text.len() * 2);
         _ = GlobalUnlock(g);
-        // Een ander programma kan het klembord heel even vasthouden.
+        // Another program can hold the clipboard for a moment.
         for i in 0.. {
             match OpenClipboard(Some(h)) {
                 Ok(()) => break,

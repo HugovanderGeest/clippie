@@ -1,8 +1,8 @@
-//! Beeld van een HDR-scherm omzetten naar gewoon beeld.
+//! Turn the picture of an HDR screen into a normal one.
 //!
-//! Vraag je Windows op een HDR-scherm om gewoon 8 bit beeld, dan kapt hij van een HDR-spel alles boven
-//! 80 nits af tot puur wit. Daarom nemen we daar 16 bit op en rekenen we het zelf om: wit in het spel
-//! wordt wit in de clip, en wat nog feller is loopt daar rustig naartoe.
+//! Ask Windows for a normal 8 bit picture on an HDR screen and it clips everything above 80 nits in
+//! an HDR game to pure white. So there we capture 16 bit and convert it ourselves: white in the game
+//! becomes white in the clip, and anything brighter gently rolls off towards it.
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D::*;
@@ -12,25 +12,25 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::core::*;
 
-const BLOKKEN: (u32, u32) = (40, 20);
-/// Tot dit deel van wit blijft een HDR-beeld precies zoals het is.
-const KNIE: f32 = 0.7;
+const BLOCKS: (u32, u32) = (40, 20);
+/// Up to this part of white an HDR picture stays exactly as it is.
+const KNEE: f32 = 0.7;
 
-/// Een scherm waarop HDR aanstaat.
+/// A screen that has HDR turned on.
 #[derive(Clone, Copy, Debug)]
-pub struct Scherm {
-    /// Hoe fel gewoon wit is, in stappen van 80 nits.
-    pub wit: f32,
-    /// Hoe fel het scherm kan, ten opzichte van dat wit.
-    pub piek: f32,
-    doel: (LUID, u32),
+pub struct HdrScreen {
+    /// How bright normal white is, in steps of 80 nits.
+    pub white: f32,
+    /// How bright the screen can go, relative to that white.
+    pub peak: f32,
+    target: (LUID, u32),
 }
 
-/// Staat HDR aan op dit scherm?
+/// Is HDR on for this screen?
 ///
-/// `None`: nu niet te zeggen. Terwijl een spel van schermstand wisselt is het scherm heel even weg;
-/// vraag het dan zo nog eens. `Some(None)`: HDR staat zeker uit.
-pub fn scherm(mon: HMONITOR) -> Option<Option<Scherm>> {
+/// `None`: can't tell right now. While a game changes display mode the screen is gone for a moment;
+/// just ask again shortly. `Some(None)`: HDR is definitely off.
+pub fn screen(mon: HMONITOR) -> Option<Option<HdrScreen>> {
     unsafe {
         let f: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
         let d = (0..).map_while(|i| f.EnumAdapters1(i).ok()).find_map(|a| {
@@ -42,19 +42,19 @@ pub fn scherm(mon: HMONITOR) -> Option<Option<Scherm>> {
         if d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
             return Some(None);
         }
-        let doel = doel_van(&d.DeviceName)?;
-        let wit = wit_van(doel)?;
-        Some(Some(Scherm { wit, piek: (d.MaxLuminance.clamp(400.0, 4000.0) / 80.0 / wit).max(1.5), doel }))
+        let target = target_of(&d.DeviceName)?;
+        let white = white_of(target)?;
+        Some(Some(HdrScreen { white, peak: (d.MaxLuminance.clamp(400.0, 4000.0) / 80.0 / white).max(1.5), target }))
     }
 }
 
-impl Scherm {
-    /// De schuif "SDR-helderheid" in Windows kan tussendoor verzet zijn. Geeft terug of dat zo is.
-    pub fn ververs(&mut self) -> bool {
-        match wit_van(self.doel) {
-            Some(w) if w != self.wit => {
-                self.piek *= self.wit / w;
-                self.wit = w;
+impl HdrScreen {
+    /// The "SDR brightness" slider in Windows may have moved. Returns whether it did.
+    pub fn refresh(&mut self) -> bool {
+        match white_of(self.target) {
+            Some(w) if w != self.white => {
+                self.peak *= self.white / w;
+                self.white = w;
                 true
             }
             _ => false,
@@ -62,8 +62,8 @@ impl Scherm {
     }
 }
 
-/// Zoek bij een schermnaam (\\.\DISPLAY1) het nummer waarmee Windows de helderheid geeft.
-fn doel_van(naam: &[u16; 32]) -> Option<(LUID, u32)> {
+/// Find the number Windows uses for the brightness of a screen name (\\.\DISPLAY1).
+fn target_of(name: &[u16; 32]) -> Option<(LUID, u32)> {
     unsafe {
         let (mut np, mut nm) = (0, 0);
         GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).ok().ok()?;
@@ -78,13 +78,13 @@ fn doel_van(naam: &[u16; 32]) -> Option<(LUID, u32)> {
                 adapterId: p.sourceInfo.adapterId,
                 id: p.sourceInfo.id,
             };
-            (DisplayConfigGetDeviceInfo(&mut n.header) == 0 && n.viewGdiDeviceName == *naam)
+            (DisplayConfigGetDeviceInfo(&mut n.header) == 0 && n.viewGdiDeviceName == *name)
                 .then_some((p.targetInfo.adapterId, p.targetInfo.id))
         })
     }
 }
 
-fn wit_van((adapter, id): (LUID, u32)) -> Option<f32> {
+fn white_of((adapter, id): (LUID, u32)) -> Option<f32> {
     let mut w = DISPLAYCONFIG_SDR_WHITE_LEVEL::default();
     w.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
         r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
@@ -96,46 +96,46 @@ fn wit_van((adapter, id): (LUID, u32)) -> Option<f32> {
 }
 
 #[repr(C)]
-struct Stand {
-    wit: f32,
-    piek: f32,
-    knie: f32,
-    leeg: f32,
-    maat: [u32; 2],
-    blokken: [u32; 2],
+struct State {
+    white: f32,
+    peak: f32,
+    knee: f32,
+    pad: f32,
+    size: [u32; 2],
+    blocks: [u32; 2],
 }
 
-/// Rekent 16 bit HDR-beeld om naar gewoon 8 bit beeld, op de videokaart.
-pub struct Omzetter {
+/// Converts a 16 bit HDR picture to a normal 8 bit one, on the GPU.
+pub struct Converter {
     d3d: ID3D11Device,
     ctx: ID3D11DeviceContext,
-    vlak: ID3D11VertexShader,
-    zet_om: ID3D11PixelShader,
-    meet: ID3D11PixelShader,
-    stand: ID3D11Buffer,
-    uit: ID3D11Texture2D,
-    uit_v: ID3D11RenderTargetView,
-    blok_v: ID3D11RenderTargetView,
-    blok: ID3D11Texture2D,
-    lees: ID3D11Texture2D,
-    onderweg: bool,
-    teller: u32,
-    maat: (u32, u32),
-    /// Het felste tot nu toe. Bij een gewoon spel blijft dit 1 en verandert er niets aan het beeld.
-    pub gezien: f32,
+    quad: ID3D11VertexShader,
+    convert: ID3D11PixelShader,
+    measure: ID3D11PixelShader,
+    state: ID3D11Buffer,
+    out: ID3D11Texture2D,
+    out_view: ID3D11RenderTargetView,
+    block_view: ID3D11RenderTargetView,
+    block: ID3D11Texture2D,
+    read: ID3D11Texture2D,
+    pending: bool,
+    counter: u32,
+    size: (u32, u32),
+    /// The brightest value so far. For a normal game this stays 1 and the picture does not change.
+    pub brightest: f32,
 }
 
-fn textuur(d3d: &ID3D11Device, maat: (u32, u32), f: DXGI_FORMAT, lezen: bool) -> Result<ID3D11Texture2D> {
+fn texture(d3d: &ID3D11Device, size: (u32, u32), f: DXGI_FORMAT, readable: bool) -> Result<ID3D11Texture2D> {
     let d = D3D11_TEXTURE2D_DESC {
-        Width: maat.0,
-        Height: maat.1,
+        Width: size.0,
+        Height: size.1,
         MipLevels: 1,
         ArraySize: 1,
         Format: f,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Usage: if lezen { D3D11_USAGE_STAGING } else { D3D11_USAGE_DEFAULT },
-        BindFlags: if lezen { 0 } else { D3D11_BIND_RENDER_TARGET.0 as u32 },
-        CPUAccessFlags: if lezen { D3D11_CPU_ACCESS_READ.0 as u32 } else { 0 },
+        Usage: if readable { D3D11_USAGE_STAGING } else { D3D11_USAGE_DEFAULT },
+        BindFlags: if readable { 0 } else { D3D11_BIND_RENDER_TARGET.0 as u32 },
+        CPUAccessFlags: if readable { D3D11_CPU_ACCESS_READ.0 as u32 } else { 0 },
         MiscFlags: 0,
     };
     let mut t = None;
@@ -143,122 +143,123 @@ fn textuur(d3d: &ID3D11Device, maat: (u32, u32), f: DXGI_FORMAT, lezen: bool) ->
     Ok(t.unwrap())
 }
 
-impl Omzetter {
-    pub fn nieuw(d3d: &ID3D11Device, maat: (u32, u32), gezien: f32) -> Result<Self> {
+impl Converter {
+    pub fn new(d3d: &ID3D11Device, size: (u32, u32), brightest: f32) -> Result<Self> {
         unsafe {
-            let (mut vlak, mut zet_om, mut meet, mut stand, mut uit_v, mut blok_v) = (None, None, None, None, None, None);
-            d3d.CreateVertexShader(include_bytes!("hdr_vlak.cso"), None, Some(&mut vlak))?;
-            d3d.CreatePixelShader(include_bytes!("hdr_zet_om.cso"), None, Some(&mut zet_om))?;
-            d3d.CreatePixelShader(include_bytes!("hdr_meet.cso"), None, Some(&mut meet))?;
+            let (mut quad, mut convert, mut measure, mut state, mut out_view, mut block_view) =
+                (None, None, None, None, None, None);
+            d3d.CreateVertexShader(include_bytes!("hdr_quad.cso"), None, Some(&mut quad))?;
+            d3d.CreatePixelShader(include_bytes!("hdr_convert.cso"), None, Some(&mut convert))?;
+            d3d.CreatePixelShader(include_bytes!("hdr_measure.cso"), None, Some(&mut measure))?;
             let b = D3D11_BUFFER_DESC {
-                ByteWidth: size_of::<Stand>() as u32,
+                ByteWidth: size_of::<State>() as u32,
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                 ..Default::default()
             };
-            d3d.CreateBuffer(&b, None, Some(&mut stand))?;
-            let uit = textuur(d3d, maat, DXGI_FORMAT_B8G8R8A8_UNORM, false)?;
-            let blok = textuur(d3d, BLOKKEN, DXGI_FORMAT_R32_FLOAT, false)?;
-            d3d.CreateRenderTargetView(&uit, None, Some(&mut uit_v))?;
-            d3d.CreateRenderTargetView(&blok, None, Some(&mut blok_v))?;
+            d3d.CreateBuffer(&b, None, Some(&mut state))?;
+            let out = texture(d3d, size, DXGI_FORMAT_B8G8R8A8_UNORM, false)?;
+            let block = texture(d3d, BLOCKS, DXGI_FORMAT_R32_FLOAT, false)?;
+            d3d.CreateRenderTargetView(&out, None, Some(&mut out_view))?;
+            d3d.CreateRenderTargetView(&block, None, Some(&mut block_view))?;
             Ok(Self {
                 d3d: d3d.clone(),
                 ctx: d3d.GetImmediateContext()?,
-                vlak: vlak.unwrap(),
-                zet_om: zet_om.unwrap(),
-                meet: meet.unwrap(),
-                stand: stand.unwrap(),
-                uit,
-                uit_v: uit_v.unwrap(),
-                blok_v: blok_v.unwrap(),
-                blok,
-                lees: textuur(d3d, BLOKKEN, DXGI_FORMAT_R32_FLOAT, true)?,
-                onderweg: false,
-                teller: 0,
-                maat,
-                gezien,
+                quad: quad.unwrap(),
+                convert: convert.unwrap(),
+                measure: measure.unwrap(),
+                state: state.unwrap(),
+                out,
+                out_view: out_view.unwrap(),
+                block_view: block_view.unwrap(),
+                block,
+                read: texture(d3d, BLOCKS, DXGI_FORMAT_R32_FLOAT, true)?,
+                pending: false,
+                counter: 0,
+                size,
+                brightest,
             })
         }
     }
 
-    pub fn maat(&self) -> (u32, u32) {
-        self.maat
+    pub fn size(&self) -> (u32, u32) {
+        self.size
     }
 
-    /// Geeft het omgerekende beeld. Vier keer per seconde kijkt hij ook hoe fel het spel wordt.
-    pub fn doe(&mut self, van: &ID3D11Texture2D, s: Scherm) -> Result<&ID3D11Texture2D> {
+    /// Returns the converted picture. Four times a second it also checks how bright the game gets.
+    pub fn run(&mut self, from: &ID3D11Texture2D, s: HdrScreen) -> Result<&ID3D11Texture2D> {
         unsafe {
-            self.lees_meting(s);
-            // Iets boven 1 is afronding, geen HDR.
-            let hdr = self.gezien > 1.02;
-            let st = Stand {
-                wit: s.wit,
-                piek: self.gezien,
-                knie: if hdr { KNIE } else { 1e9 },
-                leeg: 0.0,
-                maat: self.maat.into(),
-                blokken: BLOKKEN.into(),
+            self.read_measurement(s);
+            // Slightly above 1 is rounding, not HDR.
+            let hdr = self.brightest > 1.02;
+            let st = State {
+                white: s.white,
+                peak: self.brightest,
+                knee: if hdr { KNEE } else { 1e9 },
+                pad: 0.0,
+                size: self.size.into(),
+                blocks: BLOCKS.into(),
             };
             let c = &self.ctx;
-            c.UpdateSubresource(&self.stand, 0, None, &st as *const _ as *const _, 0, 0);
+            c.UpdateSubresource(&self.state, 0, None, &st as *const _ as *const _, 0, 0);
             let mut v = None;
-            self.d3d.CreateShaderResourceView(van, None, Some(&mut v))?;
+            self.d3d.CreateShaderResourceView(from, None, Some(&mut v))?;
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            c.VSSetShader(&self.vlak, None);
-            c.PSSetConstantBuffers(0, Some(&[Some(self.stand.clone())]));
+            c.VSSetShader(&self.quad, None);
+            c.PSSetConstantBuffers(0, Some(&[Some(self.state.clone())]));
             c.PSSetShaderResources(0, Some(&[v]));
-            if self.teller.is_multiple_of(15) && !self.onderweg {
-                self.teken(&self.meet, &self.blok_v, BLOKKEN);
-                c.CopyResource(&self.lees, &self.blok);
-                self.onderweg = true;
+            if self.counter.is_multiple_of(15) && !self.pending {
+                self.draw(&self.measure, &self.block_view, BLOCKS);
+                c.CopyResource(&self.read, &self.block);
+                self.pending = true;
             }
-            self.teller = self.teller.wrapping_add(1);
-            self.teken(&self.zet_om, &self.uit_v, self.maat);
-            // Loslaten, anders kan de volgende stap het beeld niet lezen.
+            self.counter = self.counter.wrapping_add(1);
+            self.draw(&self.convert, &self.out_view, self.size);
+            // Let go, otherwise the next step can't read the picture.
             c.OMSetRenderTargets(None, None);
             c.PSSetShaderResources(0, Some(&[None]));
-            Ok(&self.uit)
+            Ok(&self.out)
         }
     }
 
-    fn teken(&self, s: &ID3D11PixelShader, naar: &ID3D11RenderTargetView, maat: (u32, u32)) {
+    fn draw(&self, s: &ID3D11PixelShader, dest: &ID3D11RenderTargetView, size: (u32, u32)) {
         unsafe {
-            let p = D3D11_VIEWPORT { Width: maat.0 as f32, Height: maat.1 as f32, MaxDepth: 1.0, ..Default::default() };
+            let p = D3D11_VIEWPORT { Width: size.0 as f32, Height: size.1 as f32, MaxDepth: 1.0, ..Default::default() };
             self.ctx.RSSetViewports(Some(&[p]));
             self.ctx.PSSetShader(s, None);
-            self.ctx.OMSetRenderTargets(Some(&[Some(naar.clone())]), None);
+            self.ctx.OMSetRenderTargets(Some(&[Some(dest.clone())]), None);
             self.ctx.Draw(3, 0);
         }
     }
 
-    /// Haal de vorige meting op, zonder ooit op de videokaart te wachten.
-    fn lees_meting(&mut self, s: Scherm) {
-        if !self.onderweg {
+    /// Fetch the previous measurement without ever waiting for the GPU.
+    fn read_measurement(&mut self, s: HdrScreen) {
+        if !self.pending {
             return;
         }
         unsafe {
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-            if self.ctx.Map(&self.lees, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut m)).is_err() {
+            if self.ctx.Map(&self.read, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut m)).is_err() {
                 return;
             }
-            self.onderweg = false;
-            let felst = (0..BLOKKEN.1 as usize)
+            self.pending = false;
+            let brightest = (0..BLOCKS.1 as usize)
                 .flat_map(|y| {
                     std::slice::from_raw_parts(
                         (m.pData as *const u8).add(y * m.RowPitch as usize) as *const f32,
-                        BLOKKEN.0 as usize,
+                        BLOCKS.0 as usize,
                     )
                 })
                 .fold(0f32, |a, b| a.max(*b));
-            self.ctx.Unmap(&self.lees, 0);
-            self.gezien = self.gezien.max(felst.min(s.piek));
+            self.ctx.Unmap(&self.read, 0);
+            self.brightest = self.brightest.max(brightest.min(s.peak));
         }
     }
 }
 
-/// Een rekenaar zonder videokaart, voor de tests.
+/// A software device without a GPU, for the tests.
 #[cfg(test)]
-fn proefkaart() -> ID3D11Device {
+fn test_gpu() -> ID3D11Device {
     let mut d = None;
     unsafe {
         D3D11CreateDevice(
@@ -280,19 +281,19 @@ fn proefkaart() -> ID3D11Device {
 #[cfg(test)]
 mod test {
     use super::*;
-    /// Zet een beeld met deze helderheden (in nits, grijs) om en geef de grijswaarden terug.
-    fn grijs(nits: &[f32], extra: Option<[f32; 3]>) -> (Vec<u8>, [u8; 3]) {
-        let d3d = proefkaart();
-        let (b, h) = (320u32, 40u32);
-        let vak = b as usize / (nits.len() + 1);
-        let mut px = vec![0f32; (b * h * 4) as usize];
+    /// Convert a picture with these brightnesses (in nits, gray) and return the gray values.
+    fn gray(nits: &[f32], extra: Option<[f32; 3]>) -> (Vec<u8>, [u8; 3]) {
+        let d3d = test_gpu();
+        let (w, h) = (320u32, 40u32);
+        let block = w as usize / (nits.len() + 1);
+        let mut px = vec![0f32; (w * h * 4) as usize];
         for (i, p) in px.chunks_mut(4).enumerate() {
-            let k = i % b as usize / vak;
+            let k = i % w as usize / block;
             let c = if k < nits.len() { [nits[k] / 80.0; 3] } else { extra.unwrap_or_default().map(|x| x / 80.0) };
             p[..3].copy_from_slice(&c);
         }
         let d = D3D11_TEXTURE2D_DESC {
-            Width: b,
+            Width: w,
             Height: h,
             MipLevels: 1,
             ArraySize: 1,
@@ -302,45 +303,45 @@ mod test {
             ..Default::default()
         };
         let mut t = None;
-        let data = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as *const _, SysMemPitch: b * 16, SysMemSlicePitch: 0 };
+        let data = D3D11_SUBRESOURCE_DATA { pSysMem: px.as_ptr() as *const _, SysMemPitch: w * 16, SysMemSlicePitch: 0 };
         unsafe { d3d.CreateTexture2D(&d, Some(&data), Some(&mut t)).unwrap() };
-        let s = Scherm { wit: 3.0, piek: 1300.0 / 240.0, doel: Default::default() };
-        let mut o = Omzetter::nieuw(&d3d, (b, h), 1.0).unwrap();
-        let lees = textuur(&d3d, (b, h), DXGI_FORMAT_B8G8R8A8_UNORM, true).unwrap();
-        // De meting komt een paar beelden later binnen.
+        let s = HdrScreen { white: 3.0, peak: 1300.0 / 240.0, target: Default::default() };
+        let mut o = Converter::new(&d3d, (w, h), 1.0).unwrap();
+        let read = texture(&d3d, (w, h), DXGI_FORMAT_B8G8R8A8_UNORM, true).unwrap();
+        // The measurement arrives a few frames later.
         for _ in 0..40 {
-            o.doe(t.as_ref().unwrap(), s).unwrap();
+            o.run(t.as_ref().unwrap(), s).unwrap();
             unsafe { o.ctx.Flush() };
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         unsafe {
-            o.ctx.CopyResource(&lees, &o.uit);
+            o.ctx.CopyResource(&read, &o.out);
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-            o.ctx.Map(&lees, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
-            let rij = std::slice::from_raw_parts((m.pData as *const u8).add(20 * m.RowPitch as usize), b as usize * 4);
-            let at = |k: usize| &rij[(k * vak + vak / 2) * 4..][..3];
+            o.ctx.Map(&read, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+            let row = std::slice::from_raw_parts((m.pData as *const u8).add(20 * m.RowPitch as usize), w as usize * 4);
+            let at = |k: usize| &row[(k * block + block / 2) * 4..][..3];
             ((0..nits.len()).map(|k| at(k)[0]).collect(), [at(nits.len())[2], at(nits.len())[1], at(nits.len())[0]])
         }
     }
     #[test]
-    fn verdwenen_scherm_is_niet_hetzelfde_als_hdr_uit() {
-        assert!(scherm(HMONITOR(0x7fff_fff0 as _)).is_none());
+    fn missing_screen_is_not_the_same_as_hdr_off() {
+        assert!(screen(HMONITOR(0x7fff_fff0 as _)).is_none());
     }
     #[test]
-    fn gewoon_spel_blijft_exact_gelijk() {
-        // sRGB 0, 64, 127, 200 en 255 bij wit op 240 nits.
+    fn normal_game_stays_exactly_the_same() {
+        // sRGB 0, 64, 127, 200 and 255 with white at 240 nits.
         let lin = |v: f32| if v <= 0.04045 * 255.0 { v / 255.0 / 12.92 } else { ((v / 255.0 + 0.055) / 1.055).powf(2.4) };
-        let g = grijs(&[0.0, 64.0, 127.0, 200.0, 255.0].map(|v| lin(v) * 240.0), None);
+        let g = gray(&[0.0, 64.0, 127.0, 200.0, 255.0].map(|v| lin(v) * 240.0), None);
         assert_eq!(g.0, [0, 64, 127, 200, 255]);
     }
     #[test]
-    fn hdr_houdt_verschil_in_felle_delen() {
-        let (g, oranje) = grijs(&[40.0, 80.0, 160.0, 240.0, 400.0, 700.0, 1300.0], Some([1000.0, 500.0, 100.0]));
-        println!("{g:?} {oranje:?}");
+    fn hdr_keeps_detail_in_bright_parts() {
+        let (g, orange) = gray(&[40.0, 80.0, 160.0, 240.0, 400.0, 700.0, 1300.0], Some([1000.0, 500.0, 100.0]));
+        println!("{g:?} {orange:?}");
         assert!(g.windows(2).all(|w| w[1] >= w[0] + 2), "{g:?}");
-        assert!(g[1] < 170, "80 nits hoort niet bijna wit te zijn: {g:?}");
-        assert!(g[6] - g[3] >= 15, "fel en gewoon wit horen te verschillen: {g:?}");
+        assert!(g[1] < 170, "80 nits should not be almost white: {g:?}");
+        assert!(g[6] - g[3] >= 15, "bright and normal white should differ: {g:?}");
         assert!(g[3] >= 225 && g[6] >= 253, "{g:?}");
-        assert!(oranje[0] > oranje[1] + 40 && oranje[1] > oranje[2] + 40, "{oranje:?}");
+        assert!(orange[0] > orange[1] + 40 && orange[1] > orange[2] + 40, "{orange:?}");
     }
 }

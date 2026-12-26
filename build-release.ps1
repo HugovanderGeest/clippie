@@ -1,6 +1,5 @@
-# Maakt de losse clipper.exe voor de downloads op GitHub.
-# Verschil met een gewone build: hij heeft geen Visual C++-bestanden nodig, en de mapnamen van
-# deze pc staan er niet in.
+# Builds the standalone clipper.exe for the downloads on GitHub.
+# Unlike a normal build it needs no Visual C++ files, and the folder names of this PC are not in it.
 $ErrorActionPreference = 'Stop'
 $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
 $env:CARGO_ENCODED_RUSTFLAGS = @(
@@ -9,4 +8,4 @@ $env:CARGO_ENCODED_RUSTFLAGS = @(
   "--remap-path-prefix=$PSScriptRoot=clipper"
 ) -join [char]0x1f
 cargo build --release --locked --manifest-path "$PSScriptRoot\Cargo.toml" @args
-if ($LASTEXITCODE) { throw 'Bouwen lukte niet' }
+if ($LASTEXITCODE) { throw 'Build failed' }

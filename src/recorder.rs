@@ -1,0 +1,232 @@
+//! Records one game until it closes. Runs as its own process: when the game is done all memory is
+//! free again, and if something goes wrong the game does not notice.
+use clipper::audio::Audio;
+use clipper::capture::{Recording, Request};
+use clipper::clock::{MS, SEC, now};
+use clipper::popup::Popup;
+use clipper::settings::{self, log};
+use clipper::{clip, game};
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use windows::Win32::Foundation::*;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::*;
+
+const M_SAVED: u32 = WM_APP + 1;
+const KEY: i32 = 1;
+
+struct Recorder {
+    game: HWND,
+    name: String,
+    settings: settings::Settings,
+    capture: Recording,
+    audio: Audio,
+    popup: Popup,
+    busy: Arc<AtomicBool>,
+    announced: bool,
+}
+
+thread_local! {
+    static REC: RefCell<Option<Recorder>> = const { RefCell::new(None) };
+    static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static CODE: Cell<i32> = const { Cell::new(0) };
+}
+
+pub fn run(hwnd: isize) -> Result<()> {
+    unsafe {
+        let h = HWND(hwnd as _);
+        let Some(path) = game::path_of(h) else { return Ok(()) };
+        let mut t = [0u16; 256];
+        let n = GetWindowTextW(h, &mut t).max(0) as usize;
+        let name = game::name_of(&path, &String::from_utf16_lossy(&t[..n]));
+        MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
+        let settings = settings::load();
+        let k = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: GetModuleHandleW(None)?.into(),
+            lpszClassName: w!("ClipperRecorder"),
+            ..Default::default()
+        };
+        RegisterClassW(&k);
+        let window = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            k.lpszClassName,
+            w!("Clipper recorder"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(k.hInstance),
+            None,
+        )?;
+        WINDOW.set(window);
+        let request = Request {
+            length: settings.seconds * SEC,
+            height: settings.height,
+            fps: settings.fps,
+            bitrate: clip::video_budget(settings.max_mb, settings.seconds),
+            via_screen: false,
+        };
+        let o = Recorder {
+            audio: Audio::start(settings.seconds + 6, &settings.microphone, log),
+            capture: Recording::start(h, request, log),
+            popup: Popup::new()?,
+            game: h,
+            name,
+            settings,
+            busy: Default::default(),
+            announced: false,
+        };
+        REC.set(Some(o));
+        SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(in_front), 0, 0, WINEVENT_OUTOFCONTEXT);
+        update_key();
+        SetTimer(Some(window), 1, 1000, None);
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            DispatchMessageW(&m);
+        }
+        // Still writing a clip? Finish that first.
+        let o = REC.take();
+        for _ in 0..200 {
+            if !o.as_ref().is_some_and(|o| o.busy.load(Ordering::Acquire)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(o);
+        std::process::exit(CODE.get());
+    }
+}
+
+extern "system" fn in_front(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    update_key();
+}
+
+/// The key is only ours while the game is in front; anywhere else F2 is just F2.
+fn update_key() {
+    let Some((h, key, name)) =
+        REC.with(|o| o.try_borrow().ok()?.as_ref().map(|o| (o.game, o.settings.key, o.settings.key_name.clone())))
+    else {
+        return;
+    };
+    let v = WINDOW.get();
+    unsafe {
+        _ = UnregisterHotKey(Some(v), KEY);
+        if GetForegroundWindow() == h && RegisterHotKey(Some(v), KEY, MOD_NOREPEAT, key).is_err() {
+            log(format!("key {name} is taken by another program"));
+            with_recorder(|o| {
+                o.popup.show(o.game, &format!("{name} does not work"), "Another program already uses this key", false)
+            });
+        }
+    }
+}
+
+fn with_recorder(f: impl FnOnce(&mut Recorder)) {
+    REC.with(|o| {
+        if let Ok(mut o) = o.try_borrow_mut()
+            && let Some(o) = o.as_mut()
+        {
+            f(o)
+        }
+    })
+}
+
+fn save_clip(o: &mut Recorder) {
+    if o.busy.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let end = now();
+    let (buffer, pc, mic) = (o.capture.buffer.clone(), o.audio.system.clone(), o.audio.mic.clone());
+    let (max_mb, sec, busy) = (o.settings.max_mb, o.settings.seconds, o.busy.clone());
+    let target = settings::clip_path(&o.settings.folder, &o.name);
+    let v = WINDOW.get().0 as isize;
+    std::thread::spawn(move || {
+        // Wait a moment, so the picture and audio of right now are included.
+        std::thread::sleep(Duration::from_millis(150));
+        let g = buffer.lock().unwrap().grab(end - sec * SEC, clip::video_bytes(max_mb, sec));
+        let r = (|| -> Result<i64> {
+            let (Some(a), Some(z)) = (g.packets.first(), g.packets.last()) else {
+                return Err(Error::new(E_FAIL, "no picture yet"));
+            };
+            let (from, to) = (a.time, (z.time + g.format.slot()).max(end));
+            let pcm = clip::mix(&pc.lock().unwrap().cut(from, to), &mic.lock().unwrap().cut(from, to));
+            std::fs::create_dir_all(target.parent().unwrap())?;
+            let t = now();
+            clip::write(&target, &g, clip::Audio::Pcm(&pcm))?;
+            log(format!(
+                "clip: {} ({:.1} s, {:.1} MB, {} ms)",
+                target.display(),
+                (to - from) as f64 / SEC as f64,
+                std::fs::metadata(&target).map_or(0, |m| m.len()) as f64 / 1e6,
+                (now() - t) / MS
+            ));
+            Ok((to - from + SEC / 2) / SEC)
+        })();
+        let seconds = match r {
+            Ok(s) => s as isize,
+            Err(e) => {
+                log(format!("clip failed: {e}"));
+                -1
+            }
+        };
+        let bytes = std::fs::metadata(&target).map_or(0, |m| m.len());
+        busy.store(false, Ordering::Release);
+        unsafe { _ = PostMessageW(Some(HWND(v as _)), M_SAVED, WPARAM(bytes as usize), LPARAM(seconds)) };
+    });
+}
+
+extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match m {
+            WM_HOTKEY => with_recorder(save_clip),
+            M_SAVED => with_recorder(|o| match l.0 {
+                -1 => o.popup.show(o.game, "Could not save the clip", "See clipper.log for what went wrong", false),
+                s => {
+                    let mb = w.0 as f64 / 1e6;
+                    let sub = match clip::needs_nitro(mb) {
+                        None => format!("{s} seconds, ready to share"),
+                        Some(nitro) => format!("{s} seconds, {mb:.0} MB: needs {nitro}"),
+                    };
+                    o.popup.show(o.game, "Clip saved", &sub, true)
+                }
+            }),
+            WM_TIMER => {
+                let mut stop = false;
+                with_recorder(|o| {
+                    if !IsWindow(Some(o.game)).as_bool() {
+                        stop = true;
+                    } else if let Some(r) = o.capture.done() {
+                        if let Err(e) = r {
+                            log(format!("video stopped: {e}"));
+                            CODE.set(3);
+                        }
+                        stop = true;
+                    } else if !o.announced && o.capture.buffer.lock().unwrap().count() > 0 {
+                        o.announced = true;
+                        o.popup.show(
+                            o.game,
+                            &format!("{} to clip", o.settings.key_name),
+                            &format!("Saves the last {} seconds", o.settings.seconds),
+                            true,
+                        );
+                    }
+                });
+                if stop {
+                    PostQuitMessage(0);
+                }
+            }
+            WM_CLOSE => PostQuitMessage(0),
+            _ => return DefWindowProcW(h, m, w, l),
+        }
+    }
+    LRESULT(0)
+}

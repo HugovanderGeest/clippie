@@ -1,85 +1,103 @@
 # Clipper
 
-Druk op F2 en de laatste 30 seconden van je spel staan als mp4 op je schijf. Klein genoeg voor Discord zonder Nitro.
+Press F2 and the last 30 seconds of your game are on your disk as an mp4. Small enough for Discord without Nitro.
 
-Gemaakt omdat de bestaande clipprogramma's veel meer doen dan ik nodig heb, en daar ook naar draaien. Clipper is één exe van 0,6 MB, zonder account of internetverbinding.
+I made this because existing clip programs do far more than I need, and run like it. Clipper is one exe of 0.6 MB, without an account or an internet connection.
 
-## Wat het doet
+## What it does
 
-- Merkt zelf dat er een spel start en begint dan met opnemen. Zonder spel doet het niets.
-- Bewaart de laatste 30 seconden met F2, in 60 beelden per seconde, altijd onder 20 MB.
-- Neemt al het geluid van je pc op, ook als dat over meerdere apparaten verdeeld is zoals bij een GoXLR, plus je microfoon.
-- Laat een berichtje over je spel zien zonder je eruit te halen.
-- Heeft een venster om een clip in te korten en ergens op in te zoomen. Eén knop zet het stukje op je klembord, plakken in Discord of WhatsApp kan meteen.
-- Kan tegen HDR-schermen: de clip krijgt gewone kleuren en wordt niet te fel.
+- Notices by itself that a game starts and begins recording. Without a game it does nothing.
+- Saves the last 30 seconds with F2, at 60 frames per second and always under 20 MB. You can change all of that.
+- Records all the audio of your PC, even when it is spread over several devices like with a GoXLR, plus your microphone.
+- Shows a message over your game without pulling you out of it.
+- Has a window to shorten a clip and zoom in on something. One button puts the result on your clipboard, ready to paste in Discord or WhatsApp.
+- Can delete the clip right after copying, so your disk does not fill up.
+- Handles HDR screens: the clip gets normal colors and is not too bright.
 
-## Verbruik
+## What it costs
 
-Gemeten op een laptop met een RTX 5070 Ti, spel op 3440x1440 met HDR:
+Measured on a laptop with an RTX 5070 Ti, with a game at 3440x1440 in HDR and the default settings:
 
 | | |
 | --- | --- |
-| Werkgeheugen tijdens het opnemen | 80 tot 110 MB |
-| Processor | 4 tot 10% van één kern |
-| HDR omrekenen | minder dan 0,1 ms per beeld op de videokaart |
+| Memory while recording | 80 to 110 MB |
+| Processor | 4 to 10% of one core |
+| Converting HDR | less than 0.1 ms per frame on the GPU |
 
-De videokaart comprimeert het beeld met zijn eigen videochip. De laatste 30 seconden staan in het geheugen, dus er wordt pas iets naar je schijf geschreven als je clipt.
+The GPU compresses the video with its own video chip. The last 30 seconds stay in memory, so nothing is written to your disk until you clip. Longer clips and higher settings use more memory: about as much as the clip is big.
 
-## Downloaden
+## Download
 
-Je hebt Windows 11 nodig en een videokaart met H.264-encoder (vrijwel elke).
+You need Windows 11 and a GPU with an H.264 encoder (almost any).
 
-1. Download [clipper.exe](https://github.com/HugovanderGeest/clipper/releases/latest/download/clipper.exe) en zet hem in een eigen map. De instellingen komen ernaast te staan.
-2. Start hem. Bij de klok komt een icoontje: klik voor je clips, rechtsklik voor de instellingen.
-3. Moet hij met Windows meestarten? Druk op Windows+R, typ `shell:startup` en zet daar een snelkoppeling naar `clipper.exe` neer.
+1. Download [clipper.exe](https://github.com/HugovanderGeest/clipper/releases/latest/download/clipper.exe) and put it in a folder of its own. The settings end up next to it.
+2. Start it. An icon appears next to the clock: click it for your clips, right-click it for the settings.
+3. Should it start with Windows? Press Windows+R, type `shell:startup` and put a shortcut to `clipper.exe` there.
 
-Windows kan bij de eerste keer waarschuwen dat de maker onbekend is, want de exe is niet ondertekend. Vertrouw je dat niet, bouw hem dan zelf.
+Windows can warn you the first time that the publisher is unknown, because the exe is not signed. If you don't trust it, build it yourself.
 
-De clips komen in `Video's\Clips`, in een map per spel.
+The clips go to `Videos\Clips`, in a folder per game.
 
-## Zelf bouwen
+## Settings
 
-Daarvoor heb je [Rust](https://rustup.rs) nodig. De installatie van Rust vraagt zelf om de Visual Studio Build Tools als je die nog mist.
+Right-click the icon next to the clock and pick Settings.
+
+| | |
+| --- | --- |
+| Clip key | F1 to F24, Insert, Home, End, PageUp, PageDown or Pause |
+| Clip length | 15 seconds to 2 minutes |
+| Resolution | 720p, 1080p or 1440p |
+| Frame rate | 30 or 60 fps |
+| Discord limit | 20 MB (free), 50 MB (Nitro Basic) or 500 MB (Nitro) |
+| Microphone | automatic, off, or one you pick |
+| Save clips in | any folder |
+| Also record, never record | programs Clipper should or should not see as a game |
+
+The window tells you how big a clip will be. It warns you when that is too big for Discord without Nitro, or when there is too little room for a sharp picture. Everything is also in `settings.txt` next to the program, where you can fill in other values.
+
+**Copy and delete** puts the clip on your clipboard and removes it from your clips folder. Discord still has to read the file when you paste, so it stays in `%TEMP%\Clipper` for a day. Deleted the wrong one? You can get it back from there.
+
+## Build it yourself
+
+You need [Rust](https://rustup.rs) for this. Its installer asks for the Visual Studio Build Tools if you don't have them yet.
 
 ```powershell
 git clone https://github.com/HugovanderGeest/clipper
 cd clipper
-powershell -ExecutionPolicy Bypass -File installeer.ps1
+powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-Dat bouwt het programma, zet het in de map `Clipper` in je gebruikersmap en start het voortaan mee met Windows. De exe bij de downloads is gemaakt met `maak-exe.ps1`.
+This builds the program, puts it in the `Clipper` folder in your user folder and starts it with Windows from now on. The exe in the downloads was made with `build-release.ps1`.
 
-## Instellingen
+## How it works
 
-Staan in `instellingen.txt` naast het programma, met uitleg erbij. De toets, de lengte, de maximale grootte, de beeldhoogte, de microfoon en de map zijn aan te passen. Herkent Clipper een spel niet, zet de naam van het exe-bestand dan bij `extra_spellen`.
+One small program sleeps until Windows reports that another window is in front. If that is a game, it starts a second process for the recording. Close the game and that process stops, which frees all its memory.
 
-## Hoe het werkt
-
-Er draait één klein programma dat slaapt tot Windows meldt dat er een ander venster vooraan staat. Is dat een spel, dan start het een tweede proces voor de opname. Sluit je het spel, dan stopt dat proces en is al het geheugen weer vrij.
-
-| Bestand | Wat erin zit |
+| File | What is in it |
 | --- | --- |
-| `wacht.rs`, `spel.rs` | wachten op een spel en het herkennen, het icoontje bij de klok |
-| `opnemer.rs`, `popup.rs` | F2 en het berichtje over het spel |
-| `opname.rs` | beeld van Windows naar de encoder, en de laatste 30 seconden in het geheugen |
-| `hdr.rs`, `hdr.hlsl` | HDR omrekenen naar gewone kleuren |
-| `geluid.rs` | pc-geluid en microfoon |
-| `clip.rs`, `bewerk.rs` | de mp4 schrijven, inkorten en inzoomen |
-| `knipvenster.rs`, `teken.rs`, `klembord.rs` | het venster om te knippen |
+| `watcher.rs`, `game.rs` | waiting for a game and recognizing it, the icon next to the clock |
+| `recorder.rs`, `popup.rs` | F2 and the message over the game |
+| `capture.rs` | video from Windows to the encoder, and the last seconds in memory |
+| `hdr.rs`, `hdr.hlsl` | converting HDR to normal colors |
+| `audio.rs` | PC audio and microphone |
+| `clip.rs`, `edit.rs` | writing the mp4, shortening and zooming |
+| `trim_window.rs`, `settings_window.rs` | the two windows |
+| `window.rs`, `draw.rs` | what those windows share |
+| `settings.rs`, `trash.rs`, `clipboard.rs` | settings and log, deleted clips, the clipboard |
 
-Het beeld komt via Windows Graphics Capture, dezelfde weg als het schermdelen van Windows zelf. Clipper komt dus niet aan het spel of het geheugen ervan.
+The video comes from Windows Graphics Capture, the same route Windows itself uses for screen sharing. Clipper never touches the game or its memory.
 
-## Testen
+## Tests
 
 ```powershell
 cargo test --lib
 ```
 
-Met een nepspel kun je de hele opname proberen zonder echt spel. Start eerst het ene en in een tweede venster het andere:
+With a fake game you can try the whole recording without a real one. Start one first and the other in a second window:
 
 ```powershell
-cargo run --release --example testspel -- 0 0 1920 1080 60 20 bodem
-cargo run --release --example proef -- test.mp4 10 8
+cargo run --release --example fake_game -- 0 0 1920 1080 60 20 back
+cargo run --release --example record_test -- test.mp4 10 8
 ```
 
-Heb je `hdr.hlsl` veranderd, draai dan `src\hdr.cmd` om de shaders opnieuw te vertalen.
+If you change `hdr.hlsl`, run `src\hdr.cmd` to compile the shaders again.

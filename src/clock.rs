@@ -1,11 +1,11 @@
-//! Eén klok voor beeld en geluid: QPC in stappen van 100 ns.
+//! One clock for video and audio: QPC in steps of 100 ns.
 use std::sync::OnceLock;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 pub const SEC: i64 = 10_000_000;
 pub const MS: i64 = 10_000;
 
-pub fn nu() -> i64 {
+pub fn now() -> i64 {
     static FREQ: OnceLock<i64> = OnceLock::new();
     let f = *FREQ.get_or_init(|| {
         let mut f = 0;
