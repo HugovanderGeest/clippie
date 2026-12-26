@@ -2,7 +2,7 @@
 
 Druk op F2 en de laatste 30 seconden van je spel staan als mp4 op je schijf. Klein genoeg voor Discord zonder Nitro.
 
-Gemaakt omdat de bestaande clipprogramma's veel meer doen dan ik nodig heb, en daar ook naar draaien. Clipper is één exe van een halve MB, zonder account of internetverbinding.
+Gemaakt omdat de bestaande clipprogramma's veel meer doen dan ik nodig heb, en daar ook naar draaien. Clipper is één exe van 0,6 MB, zonder account of internetverbinding.
 
 ## Wat het doet
 
@@ -25,9 +25,21 @@ Gemeten op een laptop met een RTX 5070 Ti, spel op 3440x1440 met HDR:
 
 De videokaart comprimeert het beeld met zijn eigen videochip. De laatste 30 seconden staan in het geheugen, dus er wordt pas iets naar je schijf geschreven als je clipt.
 
-## Installeren
+## Downloaden
 
-Je hebt Windows 11 nodig, een videokaart met H.264-encoder (vrijwel elke) en [Rust](https://rustup.rs). De installatie van Rust vraagt zelf om de Visual Studio Build Tools als je die nog mist.
+Je hebt Windows 11 nodig en een videokaart met H.264-encoder (vrijwel elke).
+
+1. Download [clipper.exe](https://github.com/HugovanderGeest/clipper/releases/latest/download/clipper.exe) en zet hem in een eigen map. De instellingen komen ernaast te staan.
+2. Start hem. Bij de klok komt een icoontje: klik voor je clips, rechtsklik voor de instellingen.
+3. Moet hij met Windows meestarten? Druk op Windows+R, typ `shell:startup` en zet daar een snelkoppeling naar `clipper.exe` neer.
+
+Windows kan bij de eerste keer waarschuwen dat de maker onbekend is, want de exe is niet ondertekend. Vertrouw je dat niet, bouw hem dan zelf.
+
+De clips komen in `Video's\Clips`, in een map per spel.
+
+## Zelf bouwen
+
+Daarvoor heb je [Rust](https://rustup.rs) nodig. De installatie van Rust vraagt zelf om de Visual Studio Build Tools als je die nog mist.
 
 ```powershell
 git clone https://github.com/HugovanderGeest/clipper
@@ -35,9 +47,7 @@ cd clipper
 powershell -ExecutionPolicy Bypass -File installeer.ps1
 ```
 
-Dat bouwt het programma, zet het in de map `Clipper` in je gebruikersmap en start het voortaan mee met Windows. Bij de klok staat dan een icoontje: klik voor je clips, rechtsklik voor de instellingen.
-
-De clips komen in `Video's\Clips`, in een map per spel.
+Dat bouwt het programma, zet het in de map `Clipper` in je gebruikersmap en start het voortaan mee met Windows. De exe bij de downloads is gemaakt met `maak-exe.ps1`.
 
 ## Instellingen
 
