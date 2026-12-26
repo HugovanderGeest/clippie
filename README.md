@@ -19,7 +19,7 @@ Gemeten op een laptop met een RTX 5070 Ti, spel op 3440x1440 met HDR:
 
 | | |
 | --- | --- |
-| Werkgeheugen tijdens het opnemen | ongeveer 80 MB |
+| Werkgeheugen tijdens het opnemen | 80 tot 110 MB |
 | Processor | 4 tot 10% van één kern |
 | HDR omrekenen | minder dan 0,1 ms per beeld op de videokaart |
 
