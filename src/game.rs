@@ -60,7 +60,7 @@ const NOT_A_GAME: [&str; 38] = [
     "explorer.exe",
     "vlc.exe",
     "obs64.exe",
-    "clipper.exe",
+    "clippie.exe",
 ];
 
 /// Tools (mostly for VR) that sit between the games or that Windows mistakes for a game.
@@ -136,7 +136,7 @@ fn is_cloaked(hwnd: HWND) -> bool {
 }
 
 /// Parts of Windows (and us) that have a window without being a program you would pick.
-const NOT_A_PROGRAM: [&str; 4] = ["clipper.exe", "explorer.exe", "applicationframehost.exe", "textinputhost.exe"];
+const NOT_A_PROGRAM: [&str; 4] = ["clippie.exe", "explorer.exe", "applicationframehost.exe", "textinputhost.exe"];
 
 /// The programs with a window right now, as title and exe. The one you used last comes first.
 pub fn running() -> Vec<(String, String)> {

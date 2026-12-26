@@ -40,6 +40,36 @@ fn has_our_name(p: &Path) -> bool {
     date.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).eq(" 0000-00-00 00.00.00".chars())
 }
 
+/// How to show a clip: the game, and when it was. A name of your own stays the way it is.
+pub fn title(p: &Path) -> (String, String) {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let stem = stem(p);
+    let parts = || {
+        // "2026-12-23 21.34.12 discord"
+        let game = p.parent()?.file_name()?.to_string_lossy().into_owned();
+        let when = has_our_name(p).then(|| stem.strip_prefix(&game))??.trim_start();
+        let month = MONTHS.get(when[5..7].parse::<usize>().ok()?.checked_sub(1)?)?;
+        let more = when[19..].trim();
+        let more = if more.is_empty() { String::new() } else { format!(", {more}") };
+        let text = format!("{} {month}, {}{more}", when[8..10].trim_start_matches('0'), when[11..16].replace('.', ":"));
+        Some((game, text))
+    };
+    parts().unwrap_or((stem.clone(), String::new()))
+}
+
 /// Every video in this folder and the folders in it, newest first.
 fn videos(folder: &Path) -> Vec<(SystemTime, PathBuf)> {
     let mut out = vec![];
@@ -64,7 +94,7 @@ pub fn clips(folder: &Path) -> Vec<PathBuf> {
 }
 
 /// The clips that are more than `days` old at the moment `now`. 0 days = none. Leaves everything alone
-/// that Clipper did not make, or that you gave a name of your own.
+/// that Clippie did not make, or that you gave a name of your own.
 pub fn old_clips(folder: &Path, days: u32, now: SystemTime) -> Vec<PathBuf> {
     if days == 0 {
         return vec![];
@@ -98,8 +128,16 @@ mod test {
         }
     }
     #[test]
+    fn a_title_you_can_read() {
+        let title = |name: &str| title(&Path::new(r"D:\Clips\FC 27").join(name));
+        assert_eq!(title("FC 27 2026-12-03 21.34.12.mp4"), ("FC 27".into(), "3 December, 21:34".into()));
+        assert_eq!(title("FC 27 2026-12-23 21.34.12 discord.mp4").1, "23 December, 21:34, discord");
+        assert_eq!(title("best goal.mp4"), ("best goal".into(), String::new()));
+        assert_eq!(title("FC 27 2026-00-23 21.34.12.mp4"), ("FC 27 2026-00-23 21.34.12".into(), String::new()));
+    }
+    #[test]
     fn old_means_older_than_you_asked() {
-        let folder = std::env::temp_dir().join(format!("clipper-old-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("clippie-old-{}", std::process::id()));
         std::fs::create_dir_all(folder.join("FC 27")).unwrap();
         let ours = folder.join("FC 27").join("FC 27 2026-12-23 21.34.12.mp4");
         let renamed = folder.join("FC 27").join("best goal.mp4");

@@ -1,11 +1,11 @@
 //! Records one game until it closes. Runs as its own process: when the game is done all memory is
 //! free again, and if something goes wrong the game does not notice.
-use clipper::audio::{Audio, Tracks, is_silent};
-use clipper::capture::{Recording, Request, Snapshot};
-use clipper::clock::{MS, SEC, now};
-use clipper::popup::Popup;
-use clipper::settings::{self, Settings, log};
-use clipper::{clip, draw, game, library, window};
+use clippie::audio::{Audio, Tracks, is_silent};
+use clippie::capture::{Recording, Request, Snapshot};
+use clippie::clock::{MS, SEC, now};
+use clippie::popup::Popup;
+use clippie::settings::{self, Settings, log};
+use clippie::{clip, game, library, window};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,14 +48,13 @@ pub fn run(hwnd: isize) -> Result<()> {
         let name = game::name_of(&path, &String::from_utf16_lossy(&t[..n]));
         MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
         let settings = settings::load();
-        draw::set_color(settings.color);
-        let window = window::create_hidden(w!("ClipperRecorder"), proc)?;
+        let window = window::create_hidden(w!("ClippieRecorder"), proc)?;
         WINDOW.set(window);
         let request = Request {
             length: settings.seconds * SEC,
             height: settings.height,
             fps: settings.fps,
-            bitrate: clip::video_budget(settings.max_mb, settings.seconds),
+            bitrate: clip::video_budget(settings.max_mb, settings.seconds, settings.sound.bps()),
             via_screen: false,
         };
         let o = Recorder {
@@ -141,7 +140,7 @@ fn save_clip(o: &mut Recorder) {
     std::thread::spawn(move || {
         // Wait a moment, so the picture and audio of right now are included.
         std::thread::sleep(Duration::from_millis(150));
-        let bytes = clip::video_bytes(settings.max_mb, settings.seconds);
+        let bytes = clip::video_bytes(settings.max_mb, settings.seconds, settings.sound.bps());
         let video = buffer.lock().unwrap().grab(end - settings.seconds * SEC, bytes);
         let saved = write_clips(&video, end, &tracks, &settings, &name).inspect_err(|e| log(format!("clip failed: {e}"))).ok();
         busy.store(false, Ordering::Release);
@@ -162,13 +161,13 @@ fn write_clips(video: &Snapshot, end: i64, tracks: &Tracks, settings: &Settings,
     // The first one last: then it is the newest, and the first you see in the clip window.
     for (n, (addition, parts)) in settings.sound.clips().iter().enumerate().rev() {
         let t = now();
-        let sound = tracks.mix(parts, from, to);
-        if n > 0 && is_silent(&sound) {
+        let sound = tracks.layers(parts, from, to);
+        if n > 0 && is_silent(&sound[0].pcm) {
             log(format!("no clip{addition}: there was nothing to hear"));
             continue;
         }
         let target = folder.join(format!("{name}{addition}.mp4"));
-        clip::write(&target, video, clip::Audio::Pcm(&sound))?;
+        clip::write(&target, video, clip::Audio::Pcm(sound))?;
         let mb = library::megabytes(&target);
         (saved.clips, saved.mb) = (saved.clips + 1, saved.mb.max(mb));
         let (sec, ms) = ((to - from) as f64 / SEC as f64, (now() - t) / MS);
@@ -179,9 +178,8 @@ fn write_clips(video: &Snapshot, end: i64, tracks: &Tracks, settings: &Settings,
 
 fn show_result(o: &mut Recorder, saved: Option<Saved>) {
     let Some(Saved { seconds, clips, mb }) = saved else {
-        return o.popup.show(o.game, "Could not save the clip", "See clipper.log for what went wrong", false);
+        return o.popup.show(o.game, "Could not save the clip", "See clippie.log for what went wrong", false);
     };
-    draw::set_color(settings::load().color); // you may have picked another one by now
     let title = if clips == 1 { "Clip saved".into() } else { format!("{clips} clips saved") };
     let sub = match clip::needs_nitro(mb) {
         None => format!("{seconds} seconds, ready to share"),

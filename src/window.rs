@@ -6,6 +6,7 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
@@ -34,16 +35,6 @@ pub fn dark_menus() {
     }
 }
 
-/// If this window is already open: bring it to the front.
-pub fn show_existing(class: PCWSTR) -> bool {
-    unsafe {
-        let Ok(h) = FindWindowW(class, None) else { return false };
-        _ = ShowWindow(h, SW_RESTORE);
-        _ = SetForegroundWindow(h);
-        true
-    }
-}
-
 pub fn register(class: PCWSTR, proc: Proc, background: HBRUSH) -> Result<HINSTANCE> {
     unsafe {
         let inst: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -64,7 +55,7 @@ pub fn register(class: PCWSTR, proc: Proc, background: HBRUSH) -> Result<HINSTAN
 /// A window nobody sees, only to receive messages.
 pub fn create_hidden(class: PCWSTR, proc: Proc) -> Result<HWND> {
     let inst = register(class, proc, HBRUSH::default())?;
-    unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("Clipper"), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst), None) }
+    unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), class, w!("Clippie"), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst), None) }
 }
 
 /// A normal window that is not visible yet, with a title bar in the color of the window itself.
@@ -165,6 +156,12 @@ pub fn cursor(h: HWND) -> (f32, f32) {
     }
     let s = SCALE.get();
     (p.x as f32 / s, p.y as f32 / s)
+}
+
+/// Send `WM_MOUSELEAVE` once the mouse is somewhere else.
+pub fn tell_when_mouse_leaves(h: HWND) {
+    let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
+    unsafe { _ = TrackMouseEvent(&mut t) };
 }
 
 /// Give a window that is only one color another one.

@@ -1,11 +1,11 @@
-//! Records the fake game the way the real clipper does, saves a clip and measures what it costs.
+//! Records the fake game the way Clippie does, saves a clip and measures what it costs.
 //! record_test out.mp4 warmup_sec clip_sec [screen]
 //! HEIGHT=1080 FPS=30  something else than 720p at 60
 //! SOUND="two clips"   one of the choices from settings.txt; also says how loud the inaudible tones are
-use clipper::audio::{Audio, HZ, Sound};
-use clipper::capture::{Recording, Request};
-use clipper::clip;
-use clipper::clock::*;
+use clippie::audio::{Audio, HZ, Sound};
+use clippie::capture::{Recording, Request};
+use clippie::clip;
+use clippie::clock::*;
 use std::time::Duration;
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Media::MediaFoundation::*;
@@ -40,7 +40,7 @@ fn main() -> Result<()> {
     let length = (len * SEC as f32) as i64;
     unsafe {
         MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
-        let h = FindWindowW(w!("ClipperFakeGame"), None)?;
+        let h = FindWindowW(w!("ClippieFakeGame"), None)?;
         let sound = std::env::var("SOUND").unwrap_or_default();
         let sound = Sound::ALL.iter().find(|s| s.1 == sound).map_or(Sound::Everything, |s| s.0);
         let mut game = 0;
@@ -52,7 +52,7 @@ fn main() -> Result<()> {
                 length,
                 height: env("HEIGHT", 720),
                 fps: env("FPS", 60),
-                bitrate: clip::video_budget(20.0, 30),
+                bitrate: clip::video_budget(20.0, 30, sound.bps()),
                 via_screen: a.get(4).is_some(),
             },
             |s| println!("  {s}"),
@@ -70,7 +70,7 @@ fn main() -> Result<()> {
         println!("cpu {pct:.2}% of 1 core, ram {} MB (private {} MB)", m.WorkingSetSize >> 20, m.PrivateUsage >> 20);
         let end = now();
         std::thread::sleep(Duration::from_millis(150));
-        let snapshot = o.buffer.lock().unwrap().grab(end - length, clip::video_bytes(20.0, 30));
+        let snapshot = o.buffer.lock().unwrap().grab(end - length, clip::video_bytes(20.0, 30, sound.bps()));
         println!(
             "buffer {} KB, {} frames, header {} bytes",
             o.buffer.lock().unwrap().bytes() >> 10,
@@ -80,9 +80,11 @@ fn main() -> Result<()> {
         let from = snapshot.packets[0].time;
         let to = snapshot.packets.last().unwrap().time + snapshot.format.slot();
         for (addition, parts) in sound.clips() {
-            let pcm = g.tracks.mix(parts, from, to);
+            let layers = g.tracks.layers(parts, from, to);
+            let pcm = layers[0].pcm.clone();
+            println!("sounds: {}", layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(", "));
             let t = now();
-            clip::write(a[1].replace(".mp4", &format!("{addition}.mp4")).as_ref(), &snapshot, clip::Audio::Pcm(&pcm))?;
+            clip::write(a[1].replace(".mp4", &format!("{addition}.mp4")).as_ref(), &snapshot, clip::Audio::Pcm(layers))?;
             println!(
                 "clip{addition} of {:.2} s saved in {} ms, game: {:.1}, other program: {:.1}",
                 (to - from) as f64 / SEC as f64,

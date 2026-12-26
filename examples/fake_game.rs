@@ -1,4 +1,4 @@
-//! Fake game to test the clipper with: D3D11, flip model, with a pattern you can measure.
+//! Fake game to test Clippie with: D3D11, flip model, with a pattern you can measure.
 //! fake_game x y width height fps seconds [back|front]
 //! fake_game tone seconds      only an inaudible tone of 23 kHz, like another program next to the game
 //!
@@ -7,8 +7,8 @@
 //! HDR=1     a real HDR window, with steps of known brightness
 //! CHILD=1   a second process of the game also makes a tone, of 23 kHz
 //! SWITCH=1  keep jumping between fullscreen and a window, like a game does on Alt+Enter
-use clipper::audio::devices;
-use clipper::clock::{SEC, now};
+use clippie::audio::devices;
+use clippie::clock::{SEC, now};
 use std::time::Duration;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::*;
@@ -105,7 +105,7 @@ fn game_sound(sec: f32) -> Result<()> {
         for i in 0..list.GetCount()? {
             let d = list.Item(i)?;
             if d.Activate::<Endpoints::IAudioEndpointVolume>(CLSCTX_ALL, None)?.GetMute()?.as_bool() {
-                println!("tone on muted device: {}", clipper::audio::name(&d));
+                println!("tone on muted device: {}", clippie::audio::name(&d));
                 return play(&d, sec, |t| if t % SEC < SEC / 10 { sine(3000.0, t) * 12000.0 } else { 0.0 });
             }
         }
@@ -138,10 +138,10 @@ fn main() -> Result<()> {
     });
     unsafe {
         _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let k = WNDCLASSW { lpfnWndProc: Some(wnd), lpszClassName: w!("ClipperFakeGame"), ..Default::default() };
+        let k = WNDCLASSW { lpfnWndProc: Some(wnd), lpszClassName: w!("ClippieFakeGame"), ..Default::default() };
         RegisterClassW(&k);
         let ex = if front { WINDOW_EX_STYLE(0) } else { WS_EX_NOACTIVATE };
-        let win = CreateWindowExW(ex, k.lpszClassName, w!("Clipper fake game"), WS_POPUP, x, y, w, h, None, None, None, None)?;
+        let win = CreateWindowExW(ex, k.lpszClassName, w!("Clippie fake game"), WS_POPUP, x, y, w, h, None, None, None, None)?;
         _ = SetWindowPos(
             win,
             Some(if front { HWND_TOP } else { HWND_BOTTOM }),

@@ -58,6 +58,7 @@ impl Format {
 }
 
 /// One compressed frame.
+#[derive(Clone)]
 pub struct Packet {
     pub time: i64,
     pub keyframe: bool,

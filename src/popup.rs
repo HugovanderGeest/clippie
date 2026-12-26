@@ -1,6 +1,6 @@
 //! The little message on screen. Never takes focus and lets clicks through, so the game does not notice.
 use crate::draw::*;
-use crate::window;
+use crate::{settings, window};
 use std::cell::RefCell;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -53,12 +53,12 @@ pub struct Popup(HWND);
 impl Popup {
     pub fn new() -> Result<Self> {
         unsafe {
-            let class = w!("ClipperPopup");
+            let class = w!("ClippiePopup");
             let inst = window::register(class, proc, HBRUSH::default())?;
             let h = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED,
                 class,
-                w!("Clipper"),
+                crate::NAME,
                 WS_POPUP,
                 0,
                 0,
@@ -79,6 +79,7 @@ impl Popup {
     /// Top right of the screen the game is on.
     pub fn show(&self, near: HWND, title: &str, sub: &str, ok: bool) {
         CONTENT.set((title.into(), sub.into(), ok));
+        set_color(settings::load().color); // you may have picked another one by now
         unsafe {
             let mon = MonitorFromWindow(near, MONITOR_DEFAULTTONEAREST);
             let screen = window::screen_of(near).rcMonitor;

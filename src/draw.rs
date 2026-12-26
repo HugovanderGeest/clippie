@@ -183,11 +183,38 @@ impl Canvas {
 
     /// Text, vertically centered in the area.
     pub fn text(&self, s: &str, rect: (f32, f32, f32, f32), size: f32, font: Font, rgb: u32, align: Align) {
+        let (x, y, w, h) = rect;
+        let mut r = RECT { left: self.px(x), top: self.px(y), right: self.px(x + w), bottom: self.px(y + h) };
+        let align = match align {
+            Align::Left => DT_LEFT,
+            Align::Center => DT_CENTER,
+            Align::Right => DT_RIGHT,
+        };
+        self.write(s, &mut r, size, font, rgb, align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    /// How wide this text is.
+    pub fn width(&self, s: &str, size: f32, font: Font) -> f32 {
+        let mut r = RECT::default();
+        self.write(s, &mut r, size, font, 0, DT_SINGLELINE | DT_CALCRECT);
+        r.right as f32 / self.scale
+    }
+
+    /// Text over as many lines as it needs, vertically centered in the area.
+    pub fn lines(&self, s: &str, rect: (f32, f32, f32, f32), size: f32, rgb: u32) {
+        let (x, y, w, h) = rect;
+        let area = RECT { left: self.px(x), top: self.px(y), right: self.px(x + w), bottom: self.px(y + h) };
+        let mut r = area;
+        self.write(s, &mut r, size, Font::Regular, rgb, DT_WORDBREAK | DT_CALCRECT);
+        let up = (r.bottom - area.bottom) / 2;
+        (r.top, r.bottom, r.right) = (r.top - up, r.bottom - up, area.right);
+        self.write(s, &mut r, size, Font::Regular, rgb, DT_WORDBREAK);
+    }
+
+    fn write(&self, s: &str, r: &mut RECT, size: f32, font: Font, rgb: u32, how: DRAW_TEXT_FORMAT) {
         if s.is_empty() {
             return; // DrawText crashes on empty text
         }
-        let (x, y, w, h) = rect;
-        let mut r = RECT { left: self.px(x), top: self.px(y), right: self.px(x + w), bottom: self.px(y + h) };
         unsafe {
             let f = CreateFontW(
                 -self.px(size),
@@ -201,7 +228,8 @@ impl Canvas {
                 DEFAULT_CHARSET,
                 OUT_DEFAULT_PRECIS,
                 CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
+                // Thin lines get colored edges otherwise.
+                if font == Font::Icon { ANTIALIASED_QUALITY } else { CLEARTYPE_QUALITY },
                 0,
                 match font {
                     Font::Icon => w!("Segoe Fluent Icons"),
@@ -211,13 +239,11 @@ impl Canvas {
             );
             let old = SelectObject(self.mem, f.into());
             SetTextColor(self.mem, color(rgb));
-            let flags = match align {
-                Align::Left => DT_LEFT,
-                Align::Center => DT_CENTER,
-                Align::Right => DT_RIGHT,
-            };
             let mut t: Vec<u16> = s.encode_utf16().collect();
-            DrawTextW(self.mem, &mut t, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+            // Thin dark lines on a light color fade away. Twice on top of each other fixes that.
+            for _ in 0..if font == Font::Icon && text_on(rgb) == WHITE { 2 } else { 1 } {
+                DrawTextW(self.mem, &mut t, r, how | DT_NOPREFIX);
+            }
             SelectObject(self.mem, old);
             _ = DeleteObject(f.into());
         }
@@ -273,7 +299,10 @@ mod test {
             let dc = CreateCompatibleDC(None);
             let v = Canvas::new(dc, 40, 40, 1.0);
             v.text("", (0.0, 0.0, 40.0, 40.0), 14.0, Font::Regular, WHITE, Align::Left);
+            v.lines("", (0.0, 0.0, 40.0, 40.0), 14.0, WHITE);
             v.text("a", (0.0, 0.0, 40.0, 40.0), 14.0, Font::Regular, WHITE, Align::Left);
+            assert_eq!(v.width("", 14.0, Font::Regular), 0.0);
+            assert!(v.width("aa", 14.0, Font::Regular) > v.width("a", 14.0, Font::Regular));
             v.done();
             _ = DeleteDC(dc);
         }

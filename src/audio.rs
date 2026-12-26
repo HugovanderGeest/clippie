@@ -3,7 +3,7 @@
 //!
 //! For the PC audio we use "process loopback": all programs except ourselves, or just one. That is
 //! not tied to one device, so Game, Chat, Music, System and Sample of a GoXLR are all in there.
-use crate::clip;
+use crate::clip::{self, AUDIO_BPS, Layer, MIX};
 use crate::clock::{MS, SEC};
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
@@ -43,6 +43,26 @@ pub enum Part {
     Microphone,
 }
 
+impl Part {
+    /// The name on its slider in the clip window.
+    pub fn name(self) -> &'static str {
+        match self {
+            Part::Everything => "PC",
+            Part::Game => "Game",
+            Part::Discord => "Discord",
+            Part::Microphone => "Microphone",
+        }
+    }
+
+    /// Bits per second for this part on its own. Voices need less than a game.
+    fn bps(self) -> u32 {
+        match self {
+            Part::Everything | Part::Game => 128_000,
+            Part::Discord | Part::Microphone => 96_000,
+        }
+    }
+}
+
 impl Sound {
     /// Every choice, with its name in `settings.txt`.
     pub const ALL: [(Sound, &str); 5] = [
@@ -67,6 +87,12 @@ impl Sound {
             Sound::Discord => &[("", &[Part::Discord, Part::Microphone])],
             Sound::TwoClips => &[(" game", &[Part::Game]), (" discord", &[Part::Discord, Part::Microphone])],
         }
+    }
+
+    /// Bits per second for all sound in one clip: everything together, plus each part on its own.
+    pub fn bps(self) -> u32 {
+        let own = |parts: &[Part]| if parts.len() > 1 { parts.iter().map(|p| p.bps()).sum() } else { 0 };
+        AUDIO_BPS + self.clips().iter().map(|c| own(c.1)).max().unwrap_or(0)
     }
 }
 
@@ -145,7 +171,7 @@ impl Track {
     }
 }
 
-fn format(channels: u16) -> WAVEFORMATEX {
+pub(crate) fn format(channels: u16) -> WAVEFORMATEX {
     WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_PCM as u16,
         nChannels: channels,
@@ -395,13 +421,20 @@ impl Tracks {
         Self(parts.map(|p| (p, Arc::new(Mutex::new(Track::new(channels(p), seconds))))).collect())
     }
 
-    /// These parts together between two moments, in stereo.
-    pub fn mix(&self, parts: &[Part], from: i64, to: i64) -> Vec<i16> {
+    /// The sound of a clip between two moments: first these parts together, and if you can hear more
+    /// than one of them also each on its own.
+    pub fn layers(&self, parts: &[Part], from: i64, to: i64) -> Vec<Layer> {
         let cut = |t: &Mutex<Track>| {
             let t = t.lock().unwrap();
             (t.channels, t.cut(from, to))
         };
-        clip::mix(&self.0.iter().filter(|t| parts.contains(&t.0)).map(|t| cut(&t.1)).collect::<Vec<_>>())
+        let (names, cuts): (Vec<_>, Vec<_>) = self.0.iter().filter(|t| parts.contains(&t.0)).map(|t| (t.0, cut(&t.1))).unzip();
+        let pcm = clip::mix(&cuts);
+        let mut own: Vec<_> = names.into_iter().zip(cuts).filter(|(_, c)| !is_silent(&c.1)).collect();
+        let name = if own.len() == 1 { own.remove(0).0.name() } else { MIX };
+        let stereo = |(channels, s): (usize, Vec<i16>)| if channels == 2 { s } else { s.iter().flat_map(|v| [*v; 2]).collect() };
+        let own = own.into_iter().map(|(p, c)| Layer { name: p.name().into(), bps: p.bps(), pcm: stereo(c) });
+        [Layer { name: name.into(), bps: AUDIO_BPS, pcm }].into_iter().chain(own).collect()
     }
 }
 
@@ -495,6 +528,7 @@ mod test {
     }
     #[test]
     fn every_choice_records_what_it_says() {
+        assert_eq!((Sound::Game.bps(), Sound::Discord.bps(), Sound::GameAndDiscord.bps()), (160_000, 352_000, 480_000));
         let parts = |s, mic| Tracks::new(s, mic, 1).0.iter().map(|t| t.0).collect::<Vec<_>>();
         assert_eq!(parts(Sound::Everything, true), [Part::Everything, Part::Microphone]);
         assert_eq!(parts(Sound::Game, true), [Part::Game]);
@@ -518,8 +552,19 @@ mod test {
             let v = 100 * 10i16.pow(i as u32);
             track.lock().unwrap().write(0, Some(&vec![v; if *part == Part::Microphone { 480 } else { 960 }]), 480);
         }
-        let first = |parts| t.mix(parts, 0, SEC / 100)[..2].to_vec();
-        assert_eq!(first(&[Part::Game]), [100, 100]);
-        assert_eq!(first(&[Part::Discord, Part::Microphone]), [11000, 11000]);
+        let layers = |parts| -> Vec<(String, [i16; 2])> {
+            t.layers(parts, 0, SEC / 100).into_iter().map(|l| (l.name, [l.pcm[0], l.pcm[1]])).collect()
+        };
+        assert_eq!(layers(&[Part::Game]), [("Game".into(), [100, 100])]);
+        let both = [(MIX.into(), [11000, 11000]), ("Discord".into(), [1000, 1000]), ("Microphone".into(), [10000, 10000])];
+        assert_eq!(layers(&[Part::Discord, Part::Microphone]), both);
+    }
+    #[test]
+    fn a_part_you_cannot_hear_gets_no_slider() {
+        let t = Tracks::new(Sound::GameAndDiscord, true, 1);
+        assert_eq!(t.layers(&[Part::Game, Part::Discord], 0, SEC / 100).len(), 1);
+        t.0[0].1.lock().unwrap().write(0, Some(&[500; 960]), 480);
+        let l = t.layers(&[Part::Game, Part::Discord], 0, SEC / 100);
+        assert_eq!((l.len(), l[0].name.as_str(), l[0].pcm[0]), (1, "Game", 500));
     }
 }

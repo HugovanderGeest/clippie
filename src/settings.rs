@@ -35,7 +35,7 @@ impl Settings {
         let folder = if self.folder == default_folder() { String::new() } else { self.folder.display().to_string() };
         format!(
             "\
-# Clipper. Easiest to change with the settings window (right-click the icon next to the clock).
+# Clippie. Easiest to change with the settings window (right-click the icon next to the clock).
 # If you edit this file by hand, the changes count from the next game you start.
 
 # The key to clip with: F1 to F24, Insert, Home, End, PageUp, PageDown or Pause
@@ -66,7 +66,7 @@ folder = {folder}
 # Move clips to the Recycle Bin once they are this many days old. 0 = never. Renamed clips stay.
 delete_after_days = {}
 
-# Programs Clipper does not recognize as a game, or should leave alone (separated by commas)
+# Programs Clippie does not recognize as a game, or should leave alone (separated by commas)
 extra_games = {}
 never_record = {}
 
@@ -189,9 +189,9 @@ fn parse_color(s: &str) -> Option<u32> {
 }
 
 pub fn log(s: impl AsRef<str>) {
-    let path = beside_exe("clipper.log");
+    let path = beside_exe("clippie.log");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 200_000) {
-        _ = std::fs::rename(&path, beside_exe("clipper.old.log"));
+        _ = std::fs::rename(&path, beside_exe("clippie.old.log"));
     }
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {

@@ -1,7 +1,8 @@
 //! The watcher. Does nothing until Windows reports that another window is in front.
-use clipper::game::{Verdict, judge};
-use clipper::settings::{self, Settings, log};
-use clipper::{M_SETTINGS, library, trash, trim_window, window};
+use clippie::game::{Verdict, judge};
+use clippie::pages::{self, Page};
+use clippie::settings::{self, Settings, log};
+use clippie::{M_SETTINGS, library, trash, window};
 use std::cell::RefCell;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
@@ -37,12 +38,12 @@ thread_local!(static W: RefCell<Option<Watcher>> = const { RefCell::new(None) })
 
 pub fn run() -> Result<()> {
     unsafe {
-        let _slot = CreateMutexW(None, false, w!("ClipperWatcher"))?;
+        let _slot = CreateMutexW(None, false, w!("ClippieWatcher"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Already running; whoever double-clicks then wants to see their clips.
-            return trim_window::run(None);
+            return pages::run(Page::Clips, None);
         }
-        let h = window::create_hidden(w!("ClipperWatcher"), proc)?;
+        let h = window::create_hidden(w!("ClippieWatcher"), proc)?;
         // When the watcher stops, the recording stops too.
         let job = CreateJobObjectW(None, None)?;
         let mut j = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -101,7 +102,7 @@ fn icon(h: HWND, what: NOTIFY_ICON_MESSAGE) {
             .unwrap_or_default(),
             ..Default::default()
         };
-        for (target, c) in d.szTip.iter_mut().zip("Clipper: click to see your clips\0".encode_utf16()) {
+        for (target, c) in d.szTip.iter_mut().zip("Clippie :) Click to see your clips\0".encode_utf16()) {
             *target = c;
         }
         _ = Shell_NotifyIconW(what, &d);
@@ -115,7 +116,7 @@ fn start(arguments: &[&str]) -> std::io::Result<std::process::Child> {
 /// Returns whether there was one. It tells us when it is done.
 fn stop_recorder() -> bool {
     unsafe {
-        FindWindowW(w!("ClipperRecorder"), None).is_ok_and(|h| PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok())
+        FindWindowW(w!("ClippieRecorder"), None).is_ok_and(|h| PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok())
     }
 }
 
@@ -181,7 +182,7 @@ fn menu(h: HWND) {
             _ = AppendMenuW(m, MF_STRING, id, t);
         }
         _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
-        _ = AppendMenuW(m, MF_STRING, STOP, w!("Quit Clipper"));
+        _ = AppendMenuW(m, MF_STRING, STOP, w!("Quit Clippie :)"));
         let mut p = POINT::default();
         _ = GetCursorPos(&mut p);
         _ = SetForegroundWindow(h);

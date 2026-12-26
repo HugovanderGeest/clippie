@@ -11,7 +11,7 @@ use windows::core::PCWSTR;
 const KEEP: Duration = Duration::from_hours(24);
 
 pub fn folder() -> PathBuf {
-    std::env::temp_dir().join("Clipper")
+    std::env::temp_dir().join("Clippie")
 }
 
 /// A free place in the folder for a file with this name.
@@ -88,7 +88,7 @@ mod test {
     use super::*;
     #[test]
     fn keeps_a_day_and_only_removes_clips() {
-        let folder = std::env::temp_dir().join(format!("clipper-test-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("clippie-test-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         for n in ["a.mp4", "b.txt"] {
             std::fs::write(folder.join(n), "x").unwrap();
