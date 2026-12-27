@@ -54,6 +54,8 @@ pub fn run(hwnd: isize) -> Result<()> {
             length: settings.seconds * SEC,
             height: settings.height,
             fps: settings.fps,
+            motion_blur: settings.motion_blur,
+            interpolate: settings.interpolate,
             bitrate: clip::video_budget(settings.max_mb, settings.seconds, settings.sound.bps()),
             via_screen: false,
         };

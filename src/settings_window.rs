@@ -51,6 +51,8 @@ enum Row {
     Microphone,
     Height,
     Fps,
+    Interpolate,
+    MotionBlur,
     Limit,
     Folder,
     Delete,
@@ -67,7 +69,13 @@ const GROUPS: [&[(Row, &str, &str)]; 5] = [
         (Row::Sound, "\u{e767}", "Sound"),
         (Row::Microphone, "\u{e720}", "Microphone"),
     ],
-    &[(Row::Height, "\u{e7f4}", "Resolution"), (Row::Fps, "\u{e714}", "Frame rate"), (Row::Limit, "\u{e898}", "Discord limit")],
+    &[
+        (Row::Height, "\u{e7f4}", "Resolution"),
+        (Row::Fps, "\u{e714}", "Frame rate"),
+        (Row::Interpolate, "\u{e768}", "Interpolate"),
+        (Row::MotionBlur, "\u{e790}", "Motion blur"),
+        (Row::Limit, "\u{e898}", "Discord limit"),
+    ],
     &[(Row::Folder, "\u{e8b7}", "Save clips in"), (Row::Delete, "\u{e74d}", "Delete clips after")],
     &[(Row::Extra, "\u{e7c8}", "Also record"), (Row::Never, "\u{e733}", "Never record")],
     &[(Row::Color, "\u{e790}", "Color")],
@@ -99,6 +107,8 @@ enum Action {
     Seconds(i64),
     Height(u32),
     Fps(u32),
+    Interpolate(bool),
+    MotionBlur(u8),
     Limit(f64),
     Color(u32),
     OtherColor,
@@ -118,6 +128,8 @@ impl Action {
             Self::Seconds(_) => Row::Length,
             Self::Height(_) => Row::Height,
             Self::Fps(_) => Row::Fps,
+            Self::Interpolate(_) => Row::Interpolate,
+            Self::MotionBlur(_) => Row::MotionBlur,
             Self::Limit(_) => Row::Limit,
             Self::Color(_) | Self::OtherColor => Row::Color,
             Self::Sound(_) => Row::Sound,
@@ -263,8 +275,17 @@ impl Window {
 
         let all = choices(&[720, 1080, 1440], s.height).into_iter();
         out.extend(choice(all.map(|v| (text(format!("{v}p")), v == s.height, Action::Height(v))).collect()));
-        let all = choices(&[30, 60], s.fps).into_iter();
+        let all = choices(&[30, 60, 144], s.fps).into_iter();
         out.extend(choice(all.map(|v| (text(format!("{v} fps")), v == s.fps, Action::Fps(v))).collect()));
+        out.extend(choice(vec![
+            (text("Off".into()), !s.interpolate, Action::Interpolate(false)),
+            (text("60 \u{2192} 144 fps".into()), s.interpolate, Action::Interpolate(true)),
+        ]));
+        let blur = (0u8..=5).map(|v| {
+            let label = if v == 0 { "Off".into() } else { v.to_string() };
+            (text(label), v == s.motion_blur, Action::MotionBlur(v))
+        });
+        out.extend(choice(blur.collect()));
         let all = choices(&DISCORD.map(|d| d.1), s.max_mb);
         let room = all.len() == DISCORD.len();
         out.extend(choice(all.into_iter().map(|v| (limit(v, room), v == s.max_mb, Action::Limit(v))).collect()));
@@ -305,6 +326,24 @@ impl Window {
                 }
             }
             (Row::Height, _) => return quality,
+            (Row::Interpolate, _) => "Lightweight local GPU blend: 60 fps \u{2192} 144 fps",
+            (Row::MotionBlur, Some(Action::MotionBlur(0))) | (Row::MotionBlur, None) if s.motion_blur == 0 => {
+                "Off. Pick 1 (light) to 5 (heaviest)"
+            }
+            (Row::MotionBlur, Some(Action::MotionBlur(v))) => match v {
+                1 => "Level 1: subtle motion blur",
+                2 => "Level 2: light motion blur",
+                3 => "Level 3: medium motion blur",
+                4 => "Level 4: strong motion blur",
+                _ => "Level 5: heaviest motion blur",
+            },
+            (Row::MotionBlur, _) => match s.motion_blur {
+                1 => "Level 1: subtle motion blur",
+                2 => "Level 2: light motion blur",
+                3 => "Level 3: medium motion blur",
+                4 => "Level 4: strong motion blur",
+                _ => "Level 5: heaviest motion blur",
+            },
             (Row::Limit, _) => return size,
             (Row::Folder, Some(_)) => "Choose another folder",
             (Row::Delete, _) => return self.delete_hint(),
@@ -352,7 +391,8 @@ impl Window {
         let s = &self.settings;
         let tips = [
             (s.height > 720, "720p"),
-            (s.fps > 30, "30 fps"),
+            (s.fps > 60, "60 fps"),
+            (s.fps > 30 && s.fps <= 60, "30 fps"),
             (s.seconds > 15, "a shorter clip"),
             (s.max_mb < DISCORD[0].1, "a higher limit"),
         ];
@@ -433,20 +473,23 @@ impl Window {
         };
         v.text(t, (HINT, TOP, room, TOP_H), 14.0, Font::Regular, rgb, Align::Left);
         if let Some((label, _)) = &update {
-            v.fill(UPDATE.0, UPDATE.1, UPDATE.2, UPDATE.3, p.accent);
+            v.fill_round(UPDATE.0, UPDATE.1, UPDATE.2, UPDATE.3, 6.0, p.accent);
             v.text(label, UPDATE, 15.0, Font::Bold, p.on_accent, Align::Center);
         }
         for (row, icon, name, y) in rows() {
             v.text(icon, (MARGIN, y, 24.0, BAR_H), ICON, Font::Icon, p.muted, Align::Left);
             v.text(name, (LEFT, y, BAR - LEFT - 12.0, BAR_H), 15.0, Font::Regular, p.text, Align::Left);
-            v.fill(BAR, y, BAR_W, BAR_H, p.surface);
+            v.fill_round(BAR, y, BAR_W, BAR_H, 6.0, p.surface);
             let (t, warning) = self.hint(row);
             v.lines(&t, (HINT, y, RIGHT - HINT, BAR_H), 14.0, if warning { p.warning } else { p.muted });
         }
         for i in self.items() {
             let (x, y, w, h) = i.rect;
+            let hovered = self.spot == Some(i.action);
             if i.on {
-                v.fill(x, y, w, h, p.accent);
+                v.fill_round(x, y, w, h, 6.0, p.accent);
+            } else if hovered {
+                v.fill_round(x, y, w, h, 6.0, mix(p.surface, p.text, 0.10));
             }
             let front = if i.on { p.on_accent } else { p.text };
             let inside = (x + 14.0, y, w - 28.0, h);
@@ -571,6 +614,8 @@ fn act(h: HWND, action: Action) {
         Action::Seconds(v) => change(&|s| s.seconds = v),
         Action::Height(v) => change(&|s| s.height = v),
         Action::Fps(v) => change(&|s| s.fps = v),
+        Action::Interpolate(v) => change(&|s| s.interpolate = v),
+        Action::MotionBlur(v) => change(&|s| s.motion_blur = v),
         Action::Limit(v) => change(&|s| s.max_mb = v),
         Action::Color(v) => change(&|s| s.color = v),
         Action::OtherColor => {
@@ -757,6 +802,8 @@ mod test {
             let on = |f: fn(&Action) -> bool| items.iter().filter(|i| i.on && f(&i.action)).count();
             assert_eq!(on(|a| matches!(a, Action::Seconds(_))), 1);
             assert_eq!(on(|a| matches!(a, Action::Height(_))), 1);
+            assert_eq!(on(|a| matches!(a, Action::Interpolate(_))), 1);
+            assert_eq!(on(|a| matches!(a, Action::MotionBlur(_))), 1);
             assert_eq!(on(|a| matches!(a, Action::Limit(_))), 1);
             assert_eq!(on(|a| matches!(a, Action::Sound(_))), 1);
             assert_eq!(on(|a| matches!(a, Action::DeleteAfter(_))), 1);
