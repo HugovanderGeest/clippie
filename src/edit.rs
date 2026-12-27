@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use windows::Win32::Foundation::{E_FAIL, RECT};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::*;
@@ -281,7 +280,7 @@ fn zoom_in(source: &Path, format: Format, begin: i64, to: i64, z: Zoom, bytes: f
         let format = Format { bitrate: zoom_bitrate(format.pixels_per_second(), to - begin, bytes), ..format };
         let size = (format.width, format.height);
         let mut c = Codec::new(&manager, gpu.GetDesc1()?.AdapterLuid, format)?;
-        let s = Scaler::new(&d3d, (size.0 as i32, size.1 as i32), size, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709)?;
+        let s = Zoomer::new(&d3d, size)?;
         let mut out: Vec<Arc<Packet>> = vec![];
         // The encoder counts from zero, but we want to know which moment of the clip it is.
         let packet = |p: Packet| Arc::new(Packet { time: p.time + begin, ..p });

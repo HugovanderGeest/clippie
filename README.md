@@ -49,7 +49,7 @@ Measured on a laptop with an RTX 5070 Ti, with a game at 3440x1440 in HDR and th
 | --- | --- |
 | Memory while recording | 80 to 110 MB |
 | Processor | 4 to 10% of one core |
-| Converting HDR | less than 0.1 ms per frame on the GPU |
+| GPU | about 3% to copy and shrink the picture, and 5% of its separate video chip |
 
 The GPU compresses the video with its own video chip. The last 30 seconds stay in memory, so nothing is written to your disk until you clip. Longer clips and higher settings use more memory: about as much as the clip is big.
 
@@ -132,7 +132,8 @@ One small program sleeps until Windows reports that another window is in front. 
 | `watcher.rs`, `game.rs` | waiting for a game and recognizing it, the icon next to the clock |
 | `recorder.rs`, `popup.rs` | F2 and the message over the game |
 | `capture.rs` | video from Windows to the encoder, and the last seconds in memory |
-| `hdr.rs`, `hdr.hlsl` | converting HDR to normal colors |
+| `convert.rs`, `convert.hlsl` | making a frame smaller and giving it normal colors, on the GPU |
+| `hdr.rs` | whether the screen has HDR on, and how bright it is |
 | `audio.rs` | the sound of the PC, the game, Discord and the microphone |
 | `clip.rs`, `mp4.rs` | writing the mp4, with every sound in it |
 | `edit.rs` | shortening, zooming and slow motion |
@@ -160,7 +161,7 @@ cargo run --release --example record_test -- test.mp4 10 8
 
 The fake game makes a sound nobody can hear. `record_test` measures it, so you can check that the game and other programs stay apart.
 
-If you change `hdr.hlsl`, run `src\hdr.cmd` to compile the shaders again.
+If you change `convert.hlsl`, run `src\convert.cmd` to compile the shaders again.
 
 ## License
 

@@ -3,6 +3,7 @@ pub mod capture;
 pub mod clip;
 pub mod clipboard;
 pub mod clock;
+pub mod convert;
 pub mod draw;
 pub mod edit;
 pub mod game;

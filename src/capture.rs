@@ -3,6 +3,7 @@
 //! No picture ever passes through the CPU and nothing is loaded into the game, so an anti-cheat
 //! has nothing to complain about either.
 use crate::clock::{MS, SEC, now};
+use crate::convert::Converter;
 use crate::hdr;
 use crate::window::screen_of;
 use std::collections::VecDeque;
@@ -316,18 +317,16 @@ pub fn video_attributes(t: &IMFMediaType, f: Format) -> Result<()> {
     }
 }
 
-/// Scales down and converts colors, in one step on the GPU.
-pub(crate) struct Scaler {
+/// Cuts a part out of a finished video and makes it as big as the whole, on the GPU.
+pub(crate) struct Zoomer {
     dev: ID3D11VideoDevice,
     ctx: ID3D11VideoContext1,
     views: ID3D11VideoProcessorEnumerator,
     vp: ID3D11VideoProcessor,
-    source: (i32, i32),
-    target: (u32, u32),
 }
 
-impl Scaler {
-    pub fn new(d3d: &ID3D11Device, source: (i32, i32), target: (u32, u32), color: DXGI_COLOR_SPACE_TYPE) -> Result<Self> {
+impl Zoomer {
+    pub fn new(d3d: &ID3D11Device, (width, height): (u32, u32)) -> Result<Self> {
         unsafe {
             let dev: ID3D11VideoDevice = d3d.cast()?;
             let ctx: ID3D11VideoContext1 = d3d.GetImmediateContext()?.cast()?;
@@ -335,42 +334,27 @@ impl Scaler {
             let views = dev.CreateVideoProcessorEnumerator(&D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 InputFrameRate: rate,
-                InputWidth: source.0 as u32,
-                InputHeight: source.1 as u32,
+                InputWidth: width,
+                InputHeight: height,
                 OutputFrameRate: rate,
-                OutputWidth: target.0,
-                OutputHeight: target.1,
+                OutputWidth: width,
+                OutputHeight: height,
                 Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
             })?;
             let vp = dev.CreateVideoProcessor(&views, 0)?;
             // No "enhancements" by the driver: just the picture as it is.
             ctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
             ctx.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-            ctx.VideoProcessorSetStreamColorSpace1(&vp, 0, color);
+            ctx.VideoProcessorSetStreamColorSpace1(&vp, 0, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
             ctx.VideoProcessorSetOutputColorSpace1(&vp, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
-            let black = D3D11_VIDEO_COLOR {
-                Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } },
-            };
-            ctx.VideoProcessorSetOutputBackgroundColor(&vp, false, &black);
-            ctx.VideoProcessorSetStreamSourceRect(
-                &vp,
-                0,
-                true,
-                Some(&RECT { left: 0, top: 0, right: source.0, bottom: source.1 }),
-            );
-            // If the shape does not fit for a moment (during a resolution change), use black bars.
-            let s = (target.0 as f64 / source.0 as f64).min(target.1 as f64 / source.1 as f64);
-            let fit = |size: i32, d: u32| {
-                let v = (size as f64 * s).round() as i32;
-                if (v - d as i32).abs() <= 2 { (0, d as i32) } else { ((d as i32 - v) / 2, i32::midpoint(d as i32, v)) }
-            };
-            let ((l, r), (t, b)) = (fit(source.0, target.0), fit(source.1, target.1));
-            ctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&RECT { left: l, top: t, right: r, bottom: b }));
-            Ok(Self { dev, ctx, views, vp, source, target })
+            let all = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
+            ctx.VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&all));
+            ctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&all));
+            Ok(Self { dev, ctx, views, vp })
         }
     }
 
-    /// From now on only take this part of the picture (for zooming in).
+    /// From now on only take this part of the picture.
     pub fn set_crop(&self, r: RECT) {
         unsafe { self.ctx.VideoProcessorSetStreamSourceRect(&self.vp, 0, true, Some(&r)) };
     }
@@ -657,24 +641,109 @@ impl Interpolator {
 
 /// Picks 30, 60 or 144 frames per second out of everything the game draws, as evenly as possible.
 ///
-/// Looks one frame ahead: only when a frame arrives at or after the ideal moment do we know whether
-/// that one or the previous one is closest. Tested on real arrival times from 60 to 240 per second.
+/// Normally it sees every frame and looks one ahead: only when a frame arrives at or after the ideal
+/// moment do we know whether that one or the previous one is closest. Tested on real arrival times
+/// from 60 to 240 per second.
+///
+/// With a fast game that is a waste, because Windows copies the whole picture for every frame we see.
+/// So then we hold on to every buffer until just before the ideal moment, and only then let go of the
+/// oldest. Windows can't copy anything before that: one frame in the clip, one copy.
+///
+/// What it picked comes out in pairs. Next to a game most of the cost is getting a turn on the GPU at
+/// all, not what we do with it, so two frames in one turn cost half as much.
 struct Pacer<T> {
     /// Time between two frames in the clip.
     slot: i64,
     due: i64,
     held: Option<(T, i64)>,
+    /// Picked, but still waiting for the other half of the pair.
+    batch: Vec<(T, i64)>,
+    /// With a fast game: the buffers in our hands, oldest first.
+    kept: VecDeque<(T, i64)>,
+    /// With a fast game: let go this long before the ideal moment.
+    lead: Option<i64>,
+    /// How many frames we have seen since when, to know how fast the game is.
+    seen: (i64, i64),
 }
 
-impl<T> Pacer<T> {
+impl<T: Clone> Pacer<T> {
+    fn new(fps: u32) -> Self {
+        Self { slot: SEC / fps as i64, due: 0, held: None, batch: vec![], kept: VecDeque::new(), lead: None, seen: (0, 0) }
+    }
+
+    /// Give all buffers back and start looking at every frame again.
+    fn reset(&mut self) {
+        (self.held, self.lead, self.seen) = (None, None, (0, 0));
+        self.kept.clear();
+        self.batch.clear();
+    }
+
     fn advance(&mut self, t: i64) {
         // Drift along with the game, so a game running at 60 does not lose a single frame.
         let drift = (t - self.due).clamp(-self.slot / 2, self.slot / 2);
         self.due = (self.due + self.slot + drift / 20).max(t + self.slot / 2);
     }
 
-    /// Offer a new frame; returns what has to be recorded now (usually nothing or one frame).
-    fn offer(&mut self, frame: T, t: i64) -> [Option<(T, i64)>; 2] {
+    /// Every half second: is this game so much faster than the clip that we can skip frames?
+    fn look_at_speed(&mut self, t: i64) {
+        let (n, since) = self.seen;
+        if n == 0 {
+            self.seen = (1, t);
+        } else if n < 30 {
+            self.seen.0 += 1;
+        } else {
+            let gap = (t - since) / n;
+            self.lead = (gap < self.slot * 6 / 10).then_some((gap / 2).max(MS));
+            self.seen = (0, 0);
+        }
+    }
+
+    /// Are all buffers in our hands? Then this is when to `release` one.
+    fn release_at(&self) -> Option<i64> {
+        self.lead.filter(|_| self.kept.len() >= BUFFERS).map(|lead| self.due - lead)
+    }
+
+    /// Give the oldest one back, unless it still has to be drawn.
+    fn release(&mut self) {
+        let waits = |t: i64| self.batch.iter().any(|b| b.1 == t);
+        if let Some(i) = self.kept.iter().position(|k| !waits(k.1)) {
+            self.kept.remove(i);
+        }
+    }
+
+    /// Offer a new frame; returns what has to be recorded now: usually nothing or a pair.
+    fn offer(&mut self, frame: T, t: i64) -> Vec<(T, i64)> {
+        let fast = self.lead.is_some();
+        let picked = self.pick(frame, t);
+        self.batch.extend(picked.into_iter().flatten());
+        // From fast to slow or back? Then half a pair goes too, or its buffer stays behind.
+        if self.batch.len() >= BATCH || fast != self.lead.is_some() { self.rest() } else { vec![] }
+    }
+
+    /// What is still waiting, for when no new frames arrive.
+    fn rest(&mut self) -> Vec<(T, i64)> {
+        std::mem::take(&mut self.batch)
+    }
+
+    /// The frames this one makes us choose (usually none or one).
+    fn pick(&mut self, frame: T, t: i64) -> [Option<(T, i64)>; 2] {
+        match self.lead {
+            None => self.look_at_speed(t),
+            // The game became slower, so from now on every frame counts.
+            Some(_) if t > self.due + self.slot / 2 => {
+                (self.lead, self.seen) = (None, (0, 0));
+                self.kept.clear();
+            }
+            Some(lead) => {
+                self.held = None;
+                self.kept.push_back((frame.clone(), t));
+                if t < self.due - lead {
+                    return [None, None];
+                }
+                self.advance(t);
+                return [Some((frame, t)), None];
+            }
+        }
         if t < self.due {
             self.held = Some((frame, t));
             return [None, None];
@@ -716,14 +785,16 @@ fn item(hwnd: HWND, screen: bool, mon: HMONITOR) -> Result<GraphicsCaptureItem> 
     unsafe { if screen { interop.CreateForMonitor(mon) } else { interop.CreateForWindow(hwnd) } }
 }
 
-/// One we hold on to, one we process and one Windows fills.
-const BUFFERS: i32 = 3;
+/// One we hold on to, one that waits in the batch and one Windows fills.
+const BUFFERS: usize = 3;
+/// This many frames get drawn in one turn on the GPU.
+const BATCH: usize = 2;
 
 impl Source {
     fn new(dev: &IDirect3DDevice, item: &GraphicsCaptureItem, signal: HANDLE, kind: DirectXPixelFormat) -> Result<Self> {
         let signal = signal.0 as isize; // a HANDLE can't move to another thread, the number can
         let size = item.Size()?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(dev, kind, BUFFERS, size)?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(dev, kind, BUFFERS as i32, size)?;
         pool.FrameArrived(&TypedEventHandler::new(move |_, _| unsafe { SetEvent(HANDLE(signal as *mut c_void)) }))?;
         let session = pool.CreateCaptureSession(item)?;
         // No yellow border around the game, and no more frames than needed (max 250 per second; with 8 ms
@@ -932,10 +1003,9 @@ struct RecordLoop<'a> {
     misses: u32,
 
     pacer: Pacer<Direct3D11CaptureFrame>,
-    converter: Option<hdr::Converter>,
+    converter: Option<Converter>,
     blur: Option<MotionBlur>,
     interpolator: Option<Interpolator>,
-    scaler: Option<Scaler>,
     codec: Option<Codec>,
     new_size_since: Option<i64>,
 }
@@ -970,11 +1040,10 @@ impl<'a> RecordLoop<'a> {
                 last_frame: now(),
                 retries: 0,
                 misses: 0,
-                pacer: Pacer { slot: SEC / request.fps as i64, due: 0, held: None },
+                pacer: Pacer::new(request.fps),
                 converter: None,
                 blur: None,
                 interpolator: None,
-                scaler: None,
                 codec: None,
                 new_size_since: None,
             })
@@ -983,6 +1052,11 @@ impl<'a> RecordLoop<'a> {
 
     /// Wait for a frame and process it.
     fn step(&mut self) -> Result<()> {
+        if let Some(t) = self.pacer.release_at() {
+            std::thread::sleep(Duration::from_nanos((t - now()).max(0) as u64 * 100));
+            self.pacer.release();
+            self.pump()?;
+        }
         let mut frame = self.source.pool.TryGetNextFrame().ok();
         if frame.is_none() {
             unsafe { WaitForSingleObject(*self.signal, 100) };
@@ -999,6 +1073,11 @@ impl<'a> RecordLoop<'a> {
             }
         }
         let Some(frame) = frame else {
+            // Nothing moves any more, so don't wait for a second one.
+            if now - self.last_frame > SEC / 20 {
+                let rest = self.pacer.rest();
+                self.record(&rest)?;
+            }
             if !self.via_screen && in_front && !small && now - self.last_frame > 3 * SEC {
                 self.no_frames()?;
             }
@@ -1020,10 +1099,8 @@ impl<'a> RecordLoop<'a> {
         }
         self.pick_encoder(size, now, in_front)?;
         let t = frame.SystemRelativeTime()?.duration;
-        for (frame, t) in self.pacer.offer(frame, t).into_iter().flatten() {
-            self.record(&frame, t)?;
-        }
-        Ok(())
+        let picked = self.pacer.offer(frame, t);
+        self.record(&picked)
     }
 
     /// One failed frame must not cost the last 30 seconds: reconnect and carry on.
@@ -1047,10 +1124,9 @@ impl<'a> RecordLoop<'a> {
     }
 
     fn connect(&mut self) -> Result<()> {
-        self.pacer.held = None;
+        self.pacer.reset();
         self.blur = None;
         self.interpolator = None;
-        self.scaler = None;
         self.converter = None;
         let item = item(self.hwnd, self.via_screen, self.color.mon);
         self.source = at_step("connecting", item.and_then(|i| Source::new(&self.rt, &i, *self.signal, self.color.kind())))?;
@@ -1086,10 +1162,10 @@ impl<'a> RecordLoop<'a> {
     }
 
     fn new_buffers(&mut self, size: SizeInt32) -> Result<()> {
-        self.pacer.held = None;
+        self.pacer.reset();
         self.blur = None;
-        self.scaler = None;
-        at_step("new buffers", self.source.pool.Recreate(&self.rt, self.color.kind(), BUFFERS, size))?;
+        self.interpolator = None;
+        at_step("new buffers", self.source.pool.Recreate(&self.rt, self.color.kind(), BUFFERS as i32, size))?;
         self.source.size = size;
         Ok(())
     }
@@ -1114,7 +1190,6 @@ impl<'a> RecordLoop<'a> {
         (self.log)(format!("recording: {width}x{height} at {} frames/s, {:.1} Mbit/s", wanted.fps, wanted.bitrate as f32 / 1e6));
         self.buffer.lock().unwrap().restart(wanted);
         self.codec = Some(c);
-        self.scaler = None;
         self.new_size_since = None;
         Ok(())
     }
@@ -1143,71 +1218,121 @@ impl<'a> RecordLoop<'a> {
         Ok(false)
     }
 
-    /// Scale this frame down and hand it to the encoder.
-    fn record(&mut self, frame: &Direct3D11CaptureFrame, t: i64) -> Result<()> {
-        unsafe {
-            let mut from: ID3D11Texture2D = frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
-            let mut d = D3D11_TEXTURE2D_DESC::default();
-            from.GetDesc(&mut d);
-            let size = (d.Width, d.Height);
-            if let (Some(screen), DXGI_FORMAT_R16G16B16A16_FLOAT) = (self.color.hdr, d.Format) {
-                from = at_step("hdr", self.without_hdr(&from, size, screen))?;
-            }
-            if self.request.motion_blur > 0 {
-                from = at_step("motion blur", self.with_blur(&from, size, self.request.motion_blur))?;
-            }
-            if self.request.interpolate && self.request.fps == 60 {
-                if self.interpolator.as_ref().is_none_or(|i| i.size != size) {
-                    self.interpolator = Some(Interpolator::new(&self.d3d, size, 144)?);
-                }
-                let frames = self.interpolator.as_mut().unwrap().push(&from, t)?;
-                for (tex, ft) in frames {
-                    self.encode_texture(&tex, size, ft)?;
-                }
-                return Ok(());
-            }
-            self.encode_texture(&from, size, t)
+    /// Draw these frames and hand them to the encoder.
+    fn record(&mut self, frames: &[(Direct3D11CaptureFrame, i64)]) -> Result<()> {
+        if frames.is_empty() || !self.wait_for_encoder()? {
+            return Ok(()); // the encoder is really full, so we miss some
         }
-    }
-
-    fn encode_texture(&mut self, from: &ID3D11Texture2D, tex_size: (u32, u32), t: i64) -> Result<()> {
-        if !self.wait_for_encoder()? {
-            return Ok(()); // it is really full, so we miss one
+        let mut samples = vec![];
+        for (frame, t) in frames {
+            if self.request.motion_blur > 0 || (self.request.interpolate && self.request.fps == 60) {
+                samples.extend(self.draw_processed(frame, *t)?);
+            } else {
+                samples.extend(self.draw(frame, *t)?);
+            }
         }
-        unsafe {
-            let source = visible(self.source.size, tex_size);
+        for s in samples {
+            if !self.wait_for_encoder()? {
+                break;
+            }
             let c = self.codec.as_mut().unwrap();
-            let size = (c.format.width, c.format.height);
-            if self.scaler.as_ref().is_none_or(|s| s.source != source || s.target != size) {
-                self.scaler =
-                    Some(at_step("scaler", Scaler::new(&self.d3d, source, size, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709))?);
-            }
-            let sample = match c.slots.AllocateSample() {
-                Ok(m) => m,
-                Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => return Ok(()),
-                Err(e) => return at_step("encoder sample", Err(e)),
-            };
-            let buf: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
-            let mut p = std::ptr::null_mut();
-            buf.GetResource(&ID3D11Texture2D::IID, &mut p)?;
-            let target = ID3D11Texture2D::from_raw(p);
-            let converted = self.scaler.as_ref().unwrap().convert((from, 0), &target, buf.GetSubresourceIndex()?);
-            at_step(&format!("scaling {}x{}", source.0, source.1), converted)?;
-            sample.SetSampleTime(t)?;
-            sample.SetSampleDuration(c.format.slot())?;
-            at_step("feeding the encoder", c.mft.ProcessInput(0, &sample, 0))?;
+            at_step("feeding the encoder", unsafe { c.mft.ProcessInput(0, &s, 0) })?;
             c.credit -= 1;
         }
         self.misses = 0;
         Ok(())
     }
 
-    fn without_hdr(&mut self, from: &ID3D11Texture2D, size: (u32, u32), screen: hdr::HdrScreen) -> Result<ID3D11Texture2D> {
-        if self.converter.as_ref().is_none_or(|c| c.size() != size) {
-            let brightest = self.converter.as_ref().map_or(1.0, |c| c.brightest);
-            self.converter = Some(hdr::Converter::new(&self.d3d, size, brightest)?);
+    /// Apply optional GPU motion blur and/or 60->144 fps interpolation before converting for the encoder.
+    fn draw_processed(&mut self, frame: &Direct3D11CaptureFrame, t: i64) -> Result<Vec<IMFSample>> {
+        unsafe {
+            let mut from: ID3D11Texture2D = frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            from.GetDesc(&mut d);
+            let size = (d.Width, d.Height);
+            if self.request.motion_blur > 0 {
+                if self.blur.as_ref().is_none_or(|b| b.size != size) {
+                    self.blur = Some(MotionBlur::new(&self.d3d, size, self.request.motion_blur)?);
+                } else {
+                    self.blur.as_mut().unwrap().set_level(self.request.motion_blur);
+                }
+                from = at_step("motion blur", self.blur.as_mut().unwrap().blend(&from))?;
+            }
+            if self.request.interpolate && self.request.fps == 60 {
+                if self.interpolator.as_ref().is_none_or(|i| i.size != size) {
+                    self.interpolator = Some(Interpolator::new(&self.d3d, size, 144)?);
+                }
+                let out = self.interpolator.as_mut().unwrap().push(&from, t)?;
+                let mut samples = Vec::with_capacity(out.len());
+                for (tex, ft) in out {
+                    if let Some(s) = self.draw_texture(&tex, size, ft)? {
+                        samples.push(s);
+                    }
+                }
+                return Ok(samples);
+            }
+            Ok(self.draw_texture(&from, size, t)?.into_iter().collect())
         }
-        self.converter.as_mut().unwrap().run(from, screen).cloned()
+    }
+
+    /// Convert a processed texture into an encoder sample using v1.4.1's fast Converter.
+    fn draw_texture(&mut self, from: &ID3D11Texture2D, tex_size: (u32, u32), t: i64) -> Result<Option<IMFSample>> {
+        unsafe {
+            let source = visible(self.source.size, tex_size);
+            let c = self.codec.as_mut().unwrap();
+            let sample = match c.slots.AllocateSample() {
+                Ok(m) => m,
+                Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => return Ok(None),
+                Err(e) => return at_step("encoder sample", Err(e)),
+            };
+            let buf: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
+            let mut p = std::ptr::null_mut();
+            buf.GetResource(&ID3D11Texture2D::IID, &mut p)?;
+            let target = ID3D11Texture2D::from_raw(p);
+            let hdr = self.color.hdr.filter(|_| {
+                let mut d = D3D11_TEXTURE2D_DESC::default();
+                from.GetDesc(&mut d);
+                d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+            });
+            if self.converter.is_none() {
+                self.converter = Some(at_step("converter", Converter::new(&self.d3d))?);
+            }
+            let converted = self.converter.as_mut().unwrap().run(from, source, hdr, &target, buf.GetSubresourceIndex()?);
+            at_step(&format!("converting {}x{}", source.0, source.1), converted)?;
+            sample.SetSampleTime(t)?;
+            sample.SetSampleDuration(c.format.slot())?;
+            Ok(Some(sample))
+        }
+    }
+
+    /// Draw this frame into a picture for the encoder, if it has one left.
+    fn draw(&mut self, frame: &Direct3D11CaptureFrame, t: i64) -> Result<Option<IMFSample>> {
+        unsafe {
+            let from: ID3D11Texture2D = frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            from.GetDesc(&mut d);
+            let hdr = self.color.hdr.filter(|_| d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+            let source = visible(self.source.size, (d.Width, d.Height));
+
+            let c = self.codec.as_ref().unwrap();
+            let sample = match c.slots.AllocateSample() {
+                Ok(m) => m,
+                Err(e) if e.code() == MF_E_SAMPLEALLOCATOR_EMPTY => return Ok(None),
+                Err(e) => return at_step("encoder sample", Err(e)),
+            };
+            sample.SetSampleTime(t)?;
+            sample.SetSampleDuration(c.format.slot())?;
+            let buf: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
+            let mut p = std::ptr::null_mut();
+            buf.GetResource(&ID3D11Texture2D::IID, &mut p)?;
+            let target = ID3D11Texture2D::from_raw(p);
+            if self.converter.is_none() {
+                self.converter = Some(at_step("converter", Converter::new(&self.d3d))?);
+            }
+            let converted = self.converter.as_mut().unwrap().run(&from, source, hdr, &target, buf.GetSubresourceIndex()?);
+            at_step(&format!("converting {}x{}", source.0, source.1), converted)?;
+            Ok(Some(sample))
+        }
     }
 
     fn with_blur(&mut self, from: &ID3D11Texture2D, size: (u32, u32), level: u8) -> Result<ID3D11Texture2D> {
@@ -1254,17 +1379,41 @@ mod test {
         b.push(Packet { time: 500 * SEC, keyframe: true, data: vec![] }, 30 * SEC);
         assert!(b.grab(480 * SEC, usize::MAX).packets[0].time <= 480 * SEC);
     }
-    /// The moments that get picked when a game draws a frame every `step`.
-    fn choose(slot: i64, step: i64, seconds: i64) -> Vec<i64> {
-        let mut p = Pacer { slot, due: 0, held: None };
-        (0..seconds * SEC / step).flat_map(|i| p.offer((), 5 * SEC + i * step)).flatten().map(|f| f.1).collect()
+    /// A pacer with the buffers of Windows, which can only fill one that nobody holds.
+    struct Game {
+        pacer: Pacer<Arc<()>>,
+        buffers: [Arc<()>; BUFFERS],
+        copies: i64,
+    }
+    impl Game {
+        fn new(clip_fps: u32) -> Self {
+            Self { pacer: Pacer::new(clip_fps), buffers: Default::default(), copies: 0 }
+        }
+        /// What gets picked when a game draws frames at these moments.
+        fn play(&mut self, frames: impl Iterator<Item = i64>) -> Vec<i64> {
+            let mut picked = vec![];
+            for t in frames {
+                if self.pacer.release_at().is_some_and(|r| r <= t) {
+                    self.pacer.release();
+                }
+                let Some(free) = self.buffers.iter().find(|b| Arc::strong_count(b) == 1) else { continue };
+                self.copies += 1;
+                picked.extend(self.pacer.offer(free.clone(), t).into_iter().map(|f| f.1));
+            }
+            picked.extend(self.pacer.rest().into_iter().map(|f| f.1));
+            picked
+        }
+    }
+    fn choose(fps: u32, step: i64) -> (Vec<i64>, i64) {
+        let mut g = Game::new(fps);
+        (g.play((0..10 * SEC / step).map(|i| 5 * SEC + i * step)), g.copies)
     }
     #[test]
     fn pacer_misses_nothing_at_60_and_thins_out_evenly() {
-        assert!(choose(SLOT, SLOT, 10).len() >= 599);
-        assert_eq!(choose(SLOT, SEC / 30, 10).len(), 300);
+        assert!(choose(60, SLOT).0.len() >= 599);
+        assert_eq!(choose(60, SEC / 30).0.len(), 300);
         for fps in [75, 90, 120, 144, 165, 240, 360] {
-            let k = choose(SLOT, SEC / fps, 10);
+            let k = choose(60, SEC / fps).0;
             assert!((595..=605).contains(&k.len()), "{fps}: {}", k.len());
             assert!(k.windows(2).skip(5).all(|w| w[1] > w[0] && w[1] - w[0] <= SLOT + SEC / fps), "{fps}");
         }
@@ -1272,9 +1421,47 @@ mod test {
     #[test]
     fn pacer_halves_a_game_for_30_frames() {
         for fps in [30, 60, 144, 240] {
-            let k = choose(SEC / 30, SEC / fps, 10);
+            let k = choose(30, SEC / fps).0;
             assert!((298..=302).contains(&k.len()), "{fps}: {}", k.len());
             assert!(k.windows(2).skip(5).all(|w| w[1] - w[0] <= SEC / 30 + SEC / fps), "{fps}");
+        }
+    }
+    #[test]
+    fn a_fast_game_costs_one_copy_per_frame() {
+        for (clip, game) in [(60, 120), (60, 144), (60, 165), (60, 240), (60, 360), (30, 60), (30, 144)] {
+            let (picked, copies) = choose(clip, SEC / game);
+            // The first half second it still looks at everything.
+            assert!(copies <= picked.len() as i64 + 35, "{game} to {clip}: {copies} copies for {} frames", picked.len());
+        }
+    }
+    #[test]
+    fn pacer_notices_a_game_that_slows_down() {
+        // Real games are never exact: every frame up to 3 ms early or late.
+        let game = |fps: i64, from: i64, seconds: i64| {
+            (0..seconds * fps).map(move |i| from * SEC + i * SEC / fps + (i * 7919 % 61 - 30) * MS / 10)
+        };
+        let mut g = Game::new(60);
+        g.play(game(240, 5, 3));
+        assert!(g.pacer.lead.is_some());
+        for (fps, from) in [(60, 8), (75, 18)] {
+            let k = g.play(game(fps, from, 5));
+            assert!(g.pacer.lead.is_none() && k.len() >= 297, "{fps}: {}", k.len());
+            g.play(game(240, from + 5, 3));
+            assert!(g.pacer.lead.is_some());
+        }
+    }
+    #[test]
+    fn pacer_never_gets_stuck() {
+        // Speeds that jump around, with a pause now and then: there always has to be a buffer free.
+        let mut g = Game::new(60);
+        let mut t = 5 * SEC;
+        for i in 0..400i64 {
+            let fps = [240, 100, 60, 360, 90, 30, 144, 110][(i * 5 % 8) as usize];
+            let frames: Vec<i64> = (0..fps * (1 + i % 3) / 2).map(|k| t + k * SEC / fps + (k * 7919 % 31) * MS / 10).collect();
+            t = frames.last().unwrap() + SEC / fps + (i % 7 / 6) * 3 * SEC;
+            let (want, k) = (frames.len().min(30 * (1 + i as usize % 3)), g.play(frames.into_iter()));
+            assert!(k.len() + 8 >= want, "{i}: {fps} gave {} of {want}", k.len());
+            assert!(k.windows(2).all(|w| w[1] > w[0]));
         }
     }
     #[test]
@@ -1285,9 +1472,9 @@ mod test {
     }
     #[test]
     fn pacer_after_a_pause() {
-        let mut r = Pacer { slot: SLOT, due: 100 * MS, held: None };
-        assert!(r.offer('a', 95 * MS).iter().all(std::option::Option::is_none));
-        let k: Vec<char> = r.offer('b', 900 * MS).into_iter().flatten().map(|b| b.0).collect();
+        let mut r = Pacer { due: 100 * MS, ..Pacer::new(60) };
+        assert!(r.offer('a', 95 * MS).is_empty());
+        let k: Vec<char> = r.offer('b', 900 * MS).into_iter().map(|b| b.0).collect();
         assert_eq!(k, ['a', 'b']);
     }
     #[test]
@@ -1295,38 +1482,5 @@ mod test {
         assert_eq!(target_size(3440, 1440, 720), (1720, 720));
         assert_eq!(target_size(2560, 1600, 1080), (1728, 1080));
         assert_eq!(target_size(1280, 719, 720), (1278, 718)); // same shape, always even
-    }
-    #[test]
-    #[ignore = "needs a GPU with a video processor"]
-    fn scaling_survives_an_old_size() {
-        unsafe {
-            let (d3d, _m) = gpu_device(&CreateDXGIFactory1::<IDXGIFactory1>().unwrap().EnumAdapters1(0).unwrap()).unwrap();
-            let tex = |w, h, f| {
-                let d = D3D11_TEXTURE2D_DESC {
-                    Width: w,
-                    Height: h,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: f,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                    ..Default::default()
-                };
-                let mut t = None;
-                d3d.CreateTexture2D(&d, None, Some(&mut t)).unwrap();
-                t.unwrap()
-            };
-            let out = tex(1720, 720, DXGI_FORMAT_NV12);
-            for (content, real) in [
-                ((3440, 1440), (3440, 1440)),
-                ((3440, 1440), (3426, 1433)),
-                ((3440, 1440), (1280, 720)),
-                ((1280, 720), (3440, 1440)),
-            ] {
-                let source = visible(SizeInt32 { Width: content.0, Height: content.1 }, real);
-                let s = Scaler::new(&d3d, source, (1720, 720), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709).unwrap();
-                s.convert((&tex(real.0, real.1, DXGI_FORMAT_B8G8R8A8_UNORM), 0), &out, 0).unwrap();
-            }
-        }
     }
 }
