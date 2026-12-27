@@ -18,6 +18,10 @@ pub struct Settings {
     pub max_mb: f64,
     pub height: u32,
     pub fps: u32,
+    /// Motion blur strength: 0 = off, 1 = lowest, 5 = heaviest.
+    pub motion_blur: u8,
+    /// Interpolate 60 fps recordings up to 144 fps locally on the GPU.
+    pub interpolate: bool,
     pub sound: Sound,
     pub microphone: String,
     pub folder: PathBuf,
@@ -50,8 +54,14 @@ max_mb = {}
 # Height of the video: 720, 1080 or 1440. Within 20 MB, 720 is the sharpest.
 height = {}
 
-# Frames per second: 30 or 60
+# Frames per second: 30, 60 or 144
 fps = {}
+
+# Smooth motion blur by blending frames on the GPU: 0 (off) to 5 (heaviest)
+motion_blur = {}
+
+# Interpolate 60 fps recordings up to 144 fps locally on the GPU: on or off
+interpolate = {}
 
 # What you hear in a clip: everything, game, game and discord, discord or two clips.
 # With two clips you get one with the game and one with Discord and your microphone.
@@ -78,6 +88,8 @@ color = {}
             self.max_mb,
             self.height,
             self.fps,
+            self.motion_blur,
+            if self.interpolate { "on" } else { "off" },
             self.sound.name(),
             self.microphone,
             self.delete_after_days,
@@ -171,7 +183,20 @@ fn parse(text: &str) -> Settings {
         seconds: get("seconds").parse().unwrap_or(30).clamp(5, 300),
         max_mb: get("max_mb").replace(',', ".").parse().unwrap_or(20.0f64).clamp(3.0, 2000.0),
         height: get("height").parse().unwrap_or(720).clamp(360, 2160),
-        fps: if get("fps").parse().unwrap_or(60) < 45 { 30 } else { 60 },
+        fps: match get("fps").parse().unwrap_or(60) {
+            0..=44 => 30,
+            45..=101 => 60,
+            _ => 144,
+        },
+        motion_blur: {
+            let mb = get("motion_blur");
+            match mb.to_ascii_lowercase().as_str() {
+                "on" | "true" | "yes" => 3,
+                "off" | "false" | "no" | "" => 0,
+                _ => mb.parse::<u8>().unwrap_or(0).min(5),
+            }
+        },
+        interpolate: matches!(get("interpolate").to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes"),
         sound: Sound::ALL.iter().find(|s| s.1.eq_ignore_ascii_case(&sound)).map_or(Sound::Everything, |s| s.0),
         microphone: if mic.is_empty() { "auto".into() } else { mic },
         folder: if folder.is_empty() { default_folder() } else { folder.into() },
@@ -237,7 +262,9 @@ mod test {
             seconds: 60,
             max_mb: 500.0,
             height: 1440,
-            fps: 30,
+            fps: 144,
+            motion_blur: 4,
+            interpolate: true,
             sound: Sound::TwoClips,
             microphone: "Chat Mic (TC-Helicon GoXLR)".into(),
             folder: r"D:\My clips".into(),
@@ -268,6 +295,8 @@ mod test {
         let s = defaults();
         assert!(s.records_like(&Settings { color: 0, delete_after_days: 7, ..defaults() }));
         assert!(!s.records_like(&Settings { fps: 30, ..defaults() }));
+        assert!(!s.records_like(&Settings { motion_blur: 3, ..defaults() }));
+        assert!(!s.records_like(&Settings { interpolate: true, ..defaults() }));
         assert!(!s.records_like(&Settings { sound: Sound::Game, ..defaults() }));
     }
 }

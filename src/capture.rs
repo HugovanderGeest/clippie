@@ -401,7 +401,261 @@ impl Scaler {
     }
 }
 
-/// Picks 30 or 60 frames per second out of everything the game draws, as evenly as possible.
+/// Blends incoming frames on the GPU using the D3D11 video processor for smooth temporal motion blur.
+struct MotionBlur {
+    ctx: ID3D11DeviceContext,
+    vdev: ID3D11VideoDevice,
+    vctx: ID3D11VideoContext1,
+    views: ID3D11VideoProcessorEnumerator,
+    vp: ID3D11VideoProcessor,
+    prev: ID3D11Texture2D,
+    out: ID3D11Texture2D,
+    size: (u32, u32),
+    primed: bool,
+    /// How much of the new frame shows through (lower = longer, smoother trails).
+    blend_alpha: f32,
+    level: u8,
+}
+
+impl MotionBlur {
+    fn alpha_for(level: u8) -> f32 {
+        match level {
+            1 => 0.72,
+            2 => 0.56,
+            3 => 0.42,
+            4 => 0.30,
+            _ => 0.20,
+        }
+    }
+
+    fn new(d3d: &ID3D11Device, size: (u32, u32), level: u8) -> Result<Self> {
+        unsafe {
+            let vdev: ID3D11VideoDevice = d3d.cast()?;
+            let ctx = d3d.GetImmediateContext()?;
+            let vctx: ID3D11VideoContext1 = ctx.cast()?;
+            let rate = DXGI_RATIONAL { Numerator: 144, Denominator: 1 };
+            let views = vdev.CreateVideoProcessorEnumerator(&D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: rate,
+                InputWidth: size.0,
+                InputHeight: size.1,
+                OutputFrameRate: rate,
+                OutputWidth: size.0,
+                OutputHeight: size.1,
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            })?;
+            let vp = vdev.CreateVideoProcessor(&views, 0)?;
+            vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
+            vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 1, false);
+            vctx.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+            vctx.VideoProcessorSetStreamFrameFormat(&vp, 1, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+            let color = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+            vctx.VideoProcessorSetStreamColorSpace1(&vp, 0, color);
+            vctx.VideoProcessorSetStreamColorSpace1(&vp, 1, color);
+            vctx.VideoProcessorSetOutputColorSpace1(&vp, color);
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: size.0,
+                Height: size.1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                ..Default::default()
+            };
+            let (mut prev, mut out) = (None, None);
+            d3d.CreateTexture2D(&desc, None, Some(&mut prev))?;
+            d3d.CreateTexture2D(&desc, None, Some(&mut out))?;
+            let blend_alpha = Self::alpha_for(level);
+            vctx.VideoProcessorSetStreamAlpha(&vp, 0, true, 1.0);
+            vctx.VideoProcessorSetStreamAlpha(&vp, 1, true, blend_alpha);
+            Ok(Self {
+                ctx,
+                vdev,
+                vctx,
+                views,
+                vp,
+                prev: prev.unwrap(),
+                out: out.unwrap(),
+                size,
+                primed: false,
+                blend_alpha,
+                level,
+            })
+        }
+    }
+
+    fn set_level(&mut self, level: u8) {
+        if self.level != level {
+            self.level = level;
+            self.blend_alpha = Self::alpha_for(level);
+            unsafe {
+                self.vctx.VideoProcessorSetStreamAlpha(&self.vp, 1, true, self.blend_alpha);
+            }
+        }
+    }
+
+    fn blend(&mut self, from: &ID3D11Texture2D) -> Result<ID3D11Texture2D> {
+        unsafe {
+            if !self.primed {
+                self.ctx.CopyResource(&self.prev, from);
+                self.primed = true;
+                return Ok(self.prev.clone());
+            }
+            let (mut in_prev, mut in_curr, mut out_view) = (None, None, None);
+            let ivd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            self.vdev.CreateVideoProcessorInputView(&self.prev, &self.views, &ivd, Some(&mut in_prev))?;
+            self.vdev.CreateVideoProcessorInputView(from, &self.views, &ivd, Some(&mut in_curr))?;
+            let ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            self.vdev.CreateVideoProcessorOutputView(&self.out, &self.views, &ovd, Some(&mut out_view))?;
+            let mut streams = [
+                D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: ManuallyDrop::new(in_prev), ..Default::default() },
+                D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: ManuallyDrop::new(in_curr), ..Default::default() },
+            ];
+            let r = self.vctx.VideoProcessorBlt(&self.vp, out_view.as_ref(), 0, &streams);
+            for s in &mut streams {
+                ManuallyDrop::drop(&mut s.pInputSurface);
+            }
+            r?;
+            std::mem::swap(&mut self.prev, &mut self.out);
+            let _ = self.blend_alpha;
+            Ok(self.prev.clone())
+        }
+    }
+}
+
+/// Lightweight local GPU frame interpolator (60 fps -> 144 fps) using D3D11 video processor blending.
+struct Interpolator {
+    ctx: ID3D11DeviceContext,
+    vdev: ID3D11VideoDevice,
+    vctx: ID3D11VideoContext1,
+    views: ID3D11VideoProcessorEnumerator,
+    vp: ID3D11VideoProcessor,
+    prev: ID3D11Texture2D,
+    out: ID3D11Texture2D,
+    size: (u32, u32),
+    prev_t: Option<i64>,
+    next_due: i64,
+    slot: i64,
+}
+
+impl Interpolator {
+    fn new(d3d: &ID3D11Device, size: (u32, u32), out_fps: u32) -> Result<Self> {
+        unsafe {
+            let vdev: ID3D11VideoDevice = d3d.cast()?;
+            let ctx = d3d.GetImmediateContext()?;
+            let vctx: ID3D11VideoContext1 = ctx.cast()?;
+            let rate = DXGI_RATIONAL { Numerator: out_fps, Denominator: 1 };
+            let views = vdev.CreateVideoProcessorEnumerator(&D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
+                InputWidth: size.0,
+                InputHeight: size.1,
+                OutputFrameRate: rate,
+                OutputWidth: size.0,
+                OutputHeight: size.1,
+                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            })?;
+            let vp = vdev.CreateVideoProcessor(&views, 0)?;
+            vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
+            vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 1, false);
+            vctx.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+            vctx.VideoProcessorSetStreamFrameFormat(&vp, 1, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+            let color = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+            vctx.VideoProcessorSetStreamColorSpace1(&vp, 0, color);
+            vctx.VideoProcessorSetStreamColorSpace1(&vp, 1, color);
+            vctx.VideoProcessorSetOutputColorSpace1(&vp, color);
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: size.0,
+                Height: size.1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                ..Default::default()
+            };
+            let (mut prev, mut out) = (None, None);
+            d3d.CreateTexture2D(&desc, None, Some(&mut prev))?;
+            d3d.CreateTexture2D(&desc, None, Some(&mut out))?;
+            Ok(Self {
+                ctx,
+                vdev,
+                vctx,
+                views,
+                vp,
+                prev: prev.unwrap(),
+                out: out.unwrap(),
+                size,
+                prev_t: None,
+                next_due: 0,
+                slot: SEC / out_fps.max(1) as i64,
+            })
+        }
+    }
+
+    /// Generate interpolated frames between the previous frame and `curr` at timestamp `t`.
+    fn push(&mut self, curr: &ID3D11Texture2D, t: i64) -> Result<Vec<(ID3D11Texture2D, i64)>> {
+        let mut results = Vec::new();
+        unsafe {
+            let Some(prev_t) = self.prev_t else {
+                self.ctx.CopyResource(&self.prev, curr);
+                self.prev_t = Some(t);
+                self.next_due = t;
+                return Ok(results);
+            };
+            let span = (t - prev_t).max(1);
+            // Guard against huge pauses (e.g. minimized window) by resetting.
+            if span > SEC / 2 {
+                self.ctx.CopyResource(&self.prev, curr);
+                self.prev_t = Some(t);
+                self.next_due = t;
+                return Ok(results);
+            }
+            while self.next_due <= t {
+                let alpha = ((self.next_due - prev_t) as f32 / span as f32).clamp(0.0, 1.0);
+                self.vctx.VideoProcessorSetStreamAlpha(&self.vp, 0, true, 1.0);
+                self.vctx.VideoProcessorSetStreamAlpha(&self.vp, 1, true, alpha);
+                let (mut in_prev, mut in_curr, mut out_view) = (None, None, None);
+                let ivd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                };
+                self.vdev.CreateVideoProcessorInputView(&self.prev, &self.views, &ivd, Some(&mut in_prev))?;
+                self.vdev.CreateVideoProcessorInputView(curr, &self.views, &ivd, Some(&mut in_curr))?;
+                let ovd = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                };
+                self.vdev.CreateVideoProcessorOutputView(&self.out, &self.views, &ovd, Some(&mut out_view))?;
+                let mut streams = [
+                    D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: ManuallyDrop::new(in_prev), ..Default::default() },
+                    D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: ManuallyDrop::new(in_curr), ..Default::default() },
+                ];
+                let r = self.vctx.VideoProcessorBlt(&self.vp, out_view.as_ref(), 0, &streams);
+                for s in &mut streams {
+                    ManuallyDrop::drop(&mut s.pInputSurface);
+                }
+                r?;
+                results.push((self.out.clone(), self.next_due));
+                self.next_due += self.slot;
+            }
+            self.ctx.CopyResource(&self.prev, curr);
+            self.prev_t = Some(t);
+        }
+        Ok(results)
+    }
+}
+
+/// Picks 30, 60 or 144 frames per second out of everything the game draws, as evenly as possible.
 ///
 /// Looks one frame ahead: only when a frame arrives at or after the ideal moment do we know whether
 /// that one or the previous one is closest. Tested on real arrival times from 60 to 240 per second.
@@ -495,6 +749,10 @@ pub struct Request {
     /// At most this many lines and frames per second.
     pub height: u32,
     pub fps: u32,
+    /// Blend incoming frames on the GPU for smooth motion blur (0 = off, 1 = lowest, 5 = heaviest).
+    pub motion_blur: u8,
+    /// Interpolate 60 fps recordings up to 144 fps locally on the GPU.
+    pub interpolate: bool,
     /// Room per second for the picture, so the whole clip stays within the limit.
     pub bitrate: u32,
     /// Skip the window and record the screen right away.
@@ -675,6 +933,8 @@ struct RecordLoop<'a> {
 
     pacer: Pacer<Direct3D11CaptureFrame>,
     converter: Option<hdr::Converter>,
+    blur: Option<MotionBlur>,
+    interpolator: Option<Interpolator>,
     scaler: Option<Scaler>,
     codec: Option<Codec>,
     new_size_since: Option<i64>,
@@ -712,6 +972,8 @@ impl<'a> RecordLoop<'a> {
                 misses: 0,
                 pacer: Pacer { slot: SEC / request.fps as i64, due: 0, held: None },
                 converter: None,
+                blur: None,
+                interpolator: None,
                 scaler: None,
                 codec: None,
                 new_size_since: None,
@@ -786,6 +1048,8 @@ impl<'a> RecordLoop<'a> {
 
     fn connect(&mut self) -> Result<()> {
         self.pacer.held = None;
+        self.blur = None;
+        self.interpolator = None;
         self.scaler = None;
         self.converter = None;
         let item = item(self.hwnd, self.via_screen, self.color.mon);
@@ -823,6 +1087,7 @@ impl<'a> RecordLoop<'a> {
 
     fn new_buffers(&mut self, size: SizeInt32) -> Result<()> {
         self.pacer.held = None;
+        self.blur = None;
         self.scaler = None;
         at_step("new buffers", self.source.pool.Recreate(&self.rt, self.color.kind(), BUFFERS, size))?;
         self.source.size = size;
@@ -832,7 +1097,8 @@ impl<'a> RecordLoop<'a> {
     /// Different resolution? Wait until it is stable for two seconds, then start a new encoder.
     fn pick_encoder(&mut self, size: SizeInt32, now: i64, in_front: bool) -> Result<()> {
         let (width, height) = target_size(size.Width, size.Height, self.request.height);
-        let wanted = Format { width, height, fps: self.request.fps, bitrate: 0 }.with_budget(self.request.bitrate);
+        let out_fps = if self.request.interpolate && self.request.fps == 60 { 144 } else { self.request.fps };
+        let wanted = Format { width, height, fps: out_fps, bitrate: 0 }.with_budget(self.request.bitrate);
         if let Some(c) = &self.codec {
             if c.format == wanted {
                 self.new_size_since = None;
@@ -879,18 +1145,37 @@ impl<'a> RecordLoop<'a> {
 
     /// Scale this frame down and hand it to the encoder.
     fn record(&mut self, frame: &Direct3D11CaptureFrame, t: i64) -> Result<()> {
-        if !self.wait_for_encoder()? {
-            return Ok(()); // it is really full, so we miss one
-        }
         unsafe {
             let mut from: ID3D11Texture2D = frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
             let mut d = D3D11_TEXTURE2D_DESC::default();
             from.GetDesc(&mut d);
+            let size = (d.Width, d.Height);
             if let (Some(screen), DXGI_FORMAT_R16G16B16A16_FLOAT) = (self.color.hdr, d.Format) {
-                from = at_step("hdr", self.without_hdr(&from, (d.Width, d.Height), screen))?;
+                from = at_step("hdr", self.without_hdr(&from, size, screen))?;
             }
-            let source = visible(self.source.size, (d.Width, d.Height));
+            if self.request.motion_blur > 0 {
+                from = at_step("motion blur", self.with_blur(&from, size, self.request.motion_blur))?;
+            }
+            if self.request.interpolate && self.request.fps == 60 {
+                if self.interpolator.as_ref().is_none_or(|i| i.size != size) {
+                    self.interpolator = Some(Interpolator::new(&self.d3d, size, 144)?);
+                }
+                let frames = self.interpolator.as_mut().unwrap().push(&from, t)?;
+                for (tex, ft) in frames {
+                    self.encode_texture(&tex, size, ft)?;
+                }
+                return Ok(());
+            }
+            self.encode_texture(&from, size, t)
+        }
+    }
 
+    fn encode_texture(&mut self, from: &ID3D11Texture2D, tex_size: (u32, u32), t: i64) -> Result<()> {
+        if !self.wait_for_encoder()? {
+            return Ok(()); // it is really full, so we miss one
+        }
+        unsafe {
+            let source = visible(self.source.size, tex_size);
             let c = self.codec.as_mut().unwrap();
             let size = (c.format.width, c.format.height);
             if self.scaler.as_ref().is_none_or(|s| s.source != source || s.target != size) {
@@ -906,7 +1191,7 @@ impl<'a> RecordLoop<'a> {
             let mut p = std::ptr::null_mut();
             buf.GetResource(&ID3D11Texture2D::IID, &mut p)?;
             let target = ID3D11Texture2D::from_raw(p);
-            let converted = self.scaler.as_ref().unwrap().convert((&from, 0), &target, buf.GetSubresourceIndex()?);
+            let converted = self.scaler.as_ref().unwrap().convert((from, 0), &target, buf.GetSubresourceIndex()?);
             at_step(&format!("scaling {}x{}", source.0, source.1), converted)?;
             sample.SetSampleTime(t)?;
             sample.SetSampleDuration(c.format.slot())?;
@@ -923,6 +1208,15 @@ impl<'a> RecordLoop<'a> {
             self.converter = Some(hdr::Converter::new(&self.d3d, size, brightest)?);
         }
         self.converter.as_mut().unwrap().run(from, screen).cloned()
+    }
+
+    fn with_blur(&mut self, from: &ID3D11Texture2D, size: (u32, u32), level: u8) -> Result<ID3D11Texture2D> {
+        if self.blur.as_ref().is_none_or(|b| b.size != size) {
+            self.blur = Some(MotionBlur::new(&self.d3d, size, level)?);
+        } else {
+            self.blur.as_mut().unwrap().set_level(level);
+        }
+        self.blur.as_mut().unwrap().blend(from)
     }
 }
 

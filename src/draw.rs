@@ -104,7 +104,7 @@ impl Palette {
 }
 
 /// `a` with this share of `b` in it.
-fn mix(a: u32, b: u32, share: f32) -> u32 {
+pub fn mix(a: u32, b: u32, share: f32) -> u32 {
     let channel = |shift: u32| {
         let (a, b) = ((a >> shift & 0xff) as f32, (b >> shift & 0xff) as f32);
         ((a + (b - a) * share).round() as u32) << shift
@@ -178,6 +178,20 @@ impl Canvas {
             let k = CreateSolidBrush(color(rgb));
             FillRect(self.mem, &r, k);
             _ = DeleteObject(k.into());
+        }
+    }
+
+    pub fn fill_round(&self, x: f32, y: f32, w: f32, h: f32, radius: f32, rgb: u32) {
+        let d = (radius * 2.0 * self.scale).round() as i32;
+        if d <= 0 {
+            return self.fill(x, y, w, h, rgb);
+        }
+        unsafe {
+            let rgn = CreateRoundRectRgn(self.px(x), self.px(y), self.px(x + w) + 1, self.px(y + h) + 1, d, d);
+            let k = CreateSolidBrush(color(rgb));
+            _ = FillRgn(self.mem, rgn, k);
+            _ = DeleteObject(k.into());
+            _ = DeleteObject(rgn.into());
         }
     }
 
