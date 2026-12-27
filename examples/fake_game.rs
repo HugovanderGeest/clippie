@@ -6,6 +6,7 @@
 //! such a device the game makes an inaudible tone of 22 kHz.
 //! HDR=1     a real HDR window, with steps of known brightness
 //! CHILD=1   a second process of the game also makes a tone, of 23 kHz
+//! SILENT=1  no sound at all
 //! SWITCH=1  keep jumping between fullscreen and a window, like a game does on Alt+Enter
 use clippie::audio::devices;
 use clippie::clock::{SEC, now};
@@ -131,11 +132,13 @@ fn main() -> Result<()> {
         let mut child = std::process::Command::new(me).args(["tone", &a[5]]).spawn().unwrap();
         std::thread::spawn(move || child.wait());
     }
-    std::thread::spawn(move || {
-        if let Err(e) = game_sound(sec) {
-            println!("tone: {e}");
-        }
-    });
+    if std::env::var("SILENT").is_err() {
+        std::thread::spawn(move || {
+            if let Err(e) = game_sound(sec) {
+                println!("tone: {e}");
+            }
+        });
+    }
     unsafe {
         _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let k = WNDCLASSW { lpfnWndProc: Some(wnd), lpszClassName: w!("ClippieFakeGame"), ..Default::default() };
