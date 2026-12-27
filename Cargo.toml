@@ -1,6 +1,6 @@
 [package]
 name = "clippie"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2024"
 description = "A very light game clipper: F2 saves the last 30 seconds"
 license = "MIT"

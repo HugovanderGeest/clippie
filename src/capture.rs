@@ -391,9 +391,10 @@ impl Zoomer {
 /// moment do we know whether that one or the previous one is closest. Tested on real arrival times
 /// from 60 to 240 per second.
 ///
-/// With a fast game that is a waste, because Windows copies the whole picture for every frame we see.
-/// So then we hold on to every buffer until just before the ideal moment, and only then let go of the
-/// oldest. Windows can't copy anything before that: one frame in the clip, one copy.
+/// With a game that is faster than the clip that is a waste, because Windows copies the whole picture
+/// for every frame we see, and that costs the game more than all the rest we do. So then we hold on to
+/// every buffer until just before the ideal moment, and only then let go of the oldest. Windows can't
+/// copy anything before that: one frame in the clip, one copy.
 ///
 /// What it picked comes out in pairs. Next to a game most of the cost is getting a turn on the GPU at
 /// all, not what we do with it, so two frames in one turn cost half as much.
@@ -404,6 +405,8 @@ struct Pacer<T> {
     held: Option<(T, i64)>,
     /// Picked, but still waiting for the other half of the pair.
     batch: Vec<(T, i64)>,
+    /// The pair is complete.
+    full: bool,
     /// With a fast game: the buffers in our hands, oldest first.
     kept: VecDeque<(T, i64)>,
     /// With a fast game: let go this long before the ideal moment.
@@ -414,12 +417,13 @@ struct Pacer<T> {
 
 impl<T: Clone> Pacer<T> {
     fn new(fps: u32) -> Self {
-        Self { slot: SEC / fps as i64, due: 0, held: None, batch: vec![], kept: VecDeque::new(), lead: None, seen: (0, 0) }
+        let slot = SEC / fps as i64;
+        Self { slot, due: 0, held: None, batch: vec![], full: false, kept: VecDeque::new(), lead: None, seen: (0, 0) }
     }
 
     /// Give all buffers back and start looking at every frame again.
     fn reset(&mut self) {
-        (self.held, self.lead, self.seen) = (None, None, (0, 0));
+        (self.held, self.lead, self.seen, self.full) = (None, None, (0, 0), false);
         self.kept.clear();
         self.batch.clear();
     }
@@ -439,7 +443,10 @@ impl<T: Clone> Pacer<T> {
             self.seen.0 += 1;
         } else {
             let gap = (t - since) / n;
-            self.lead = (gap < self.slot * 6 / 10).then_some((gap / 2).max(MS));
+            // Half a frame early gives the one closest to the ideal moment. A game that is only a bit
+            // faster than the clip gets more time: miss a frame there and the next one is far too late.
+            let lead = (gap / 2).max(gap - self.slot / 4).max(MS);
+            self.lead = (gap < self.slot * 85 / 100).then_some(lead);
             self.seen = (0, 0);
         }
     }
@@ -457,17 +464,23 @@ impl<T: Clone> Pacer<T> {
         }
     }
 
-    /// Offer a new frame; returns what has to be recorded now: usually nothing or a pair.
-    fn offer(&mut self, frame: T, t: i64) -> Vec<(T, i64)> {
+    /// Offer a new frame.
+    fn offer(&mut self, frame: T, t: i64) {
         let fast = self.lead.is_some();
         let picked = self.pick(frame, t);
         self.batch.extend(picked.into_iter().flatten());
         // From fast to slow or back? Then half a pair goes too, or its buffer stays behind.
-        if self.batch.len() >= BATCH || fast != self.lead.is_some() { self.rest() } else { vec![] }
+        self.full = self.batch.len() >= BATCH || fast != self.lead.is_some();
+    }
+
+    /// What has to be drawn now: usually nothing or a pair.
+    fn take_pair(&mut self) -> Vec<(T, i64)> {
+        if self.full { self.rest() } else { vec![] }
     }
 
     /// What is still waiting, for when no new frames arrive.
     fn rest(&mut self) -> Vec<(T, i64)> {
+        self.full = false;
         std::mem::take(&mut self.batch)
     }
 
@@ -476,7 +489,7 @@ impl<T: Clone> Pacer<T> {
         match self.lead {
             None => self.look_at_speed(t),
             // The game became slower, so from now on every frame counts.
-            Some(_) if t > self.due + self.slot / 2 => {
+            Some(lead) if t > self.due + self.slot / 2 + lead => {
                 (self.lead, self.seen) = (None, (0, 0));
                 self.kept.clear();
             }
@@ -790,11 +803,15 @@ impl<'a> RecordLoop<'a> {
 
     /// Wait for a frame and process it.
     fn step(&mut self) -> Result<()> {
+        // First let go of a buffer, and only then draw. Next to a game that uses the whole GPU drawing
+        // can take 16 ms, and until we let go Windows has nowhere to put the next frame.
         if let Some(t) = self.pacer.release_at() {
             std::thread::sleep(Duration::from_nanos((t - now()).max(0) as u64 * 100));
             self.pacer.release();
             self.pump()?;
         }
+        let pair = self.pacer.take_pair();
+        self.record(pair)?;
         let mut frame = self.source.pool.TryGetNextFrame().ok();
         if frame.is_none() {
             unsafe { WaitForSingleObject(*self.signal, 100) };
@@ -814,7 +831,7 @@ impl<'a> RecordLoop<'a> {
             // Nothing moves any more, so don't wait for a second one.
             if now - self.last_frame > SEC / 20 {
                 let rest = self.pacer.rest();
-                self.record(&rest)?;
+                self.record(rest)?;
             }
             if !self.via_screen && in_front && !small && now - self.last_frame > 3 * SEC {
                 self.no_frames()?;
@@ -837,8 +854,8 @@ impl<'a> RecordLoop<'a> {
         }
         self.pick_encoder(size, now, in_front)?;
         let t = frame.SystemRelativeTime()?.duration;
-        let picked = self.pacer.offer(frame, t);
-        self.record(&picked)
+        self.pacer.offer(frame, t);
+        Ok(())
     }
 
     /// One failed frame must not cost the last 30 seconds: reconnect and carry on.
@@ -952,12 +969,12 @@ impl<'a> RecordLoop<'a> {
     }
 
     /// Draw these frames and hand them to the encoder.
-    fn record(&mut self, frames: &[(Direct3D11CaptureFrame, i64)]) -> Result<()> {
+    fn record(&mut self, frames: Vec<(Direct3D11CaptureFrame, i64)>) -> Result<()> {
         if frames.is_empty() || !self.wait_for_encoder()? {
             return Ok(()); // the encoder is really full, so we miss some
         }
         let mut samples = vec![];
-        for (frame, t) in frames {
+        for (frame, t) in &frames {
             samples.extend(self.draw(frame, *t)?);
         }
         for s in samples {
@@ -1042,22 +1059,45 @@ mod test {
         pacer: Pacer<Arc<()>>,
         buffers: [Arc<()>; BUFFERS],
         copies: i64,
+        /// How long it takes to draw a pair.
+        drawing: i64,
+        /// The pair that is being drawn, and when that is done.
+        busy: (Vec<(Arc<()>, i64)>, i64),
+        /// How often a buffer was let go more than 2 ms too late.
+        late: i64,
     }
     impl Game {
         fn new(clip_fps: u32) -> Self {
-            Self { pacer: Pacer::new(clip_fps), buffers: Default::default(), copies: 0 }
+            let pacer = Pacer::new(clip_fps);
+            Self { pacer, buffers: Default::default(), copies: 0, drawing: 0, busy: (vec![], 0), late: 0 }
         }
-        /// What gets picked when a game draws frames at these moments.
+        /// What gets picked when a game draws frames at these moments. Everything in the order of `step`.
         fn play(&mut self, frames: impl Iterator<Item = i64>) -> Vec<i64> {
-            let mut picked = vec![];
+            let (mut picked, mut now) = (vec![], 0);
             for t in frames {
-                if self.pacer.release_at().is_some_and(|r| r <= t) {
+                if let Some(r) = self.pacer.release_at() {
+                    if now.max(r) > t {
+                        continue; // all buffers are still in our hands, so Windows skips this one
+                    }
                     self.pacer.release();
+                    now = now.max(r);
+                    self.late += (now - r > 2 * MS) as i64;
+                }
+                let pair = self.pacer.take_pair();
+                if !pair.is_empty() {
+                    picked.extend(pair.iter().map(|f| f.1));
+                    now += self.drawing;
+                    self.busy = (pair, now);
+                }
+                if self.busy.1 <= t {
+                    self.busy.0.clear();
                 }
                 let Some(free) = self.buffers.iter().find(|b| Arc::strong_count(b) == 1) else { continue };
                 self.copies += 1;
-                picked.extend(self.pacer.offer(free.clone(), t).into_iter().map(|f| f.1));
+                self.pacer.offer(free.clone(), t);
+                now = now.max(t);
             }
+            self.busy.0.clear();
             picked.extend(self.pacer.rest().into_iter().map(|f| f.1));
             picked
         }
@@ -1086,25 +1126,53 @@ mod test {
     }
     #[test]
     fn a_fast_game_costs_one_copy_per_frame() {
-        for (clip, game) in [(60, 120), (60, 144), (60, 165), (60, 240), (60, 360), (30, 60), (30, 144)] {
+        for (clip, game) in [(60, 75), (60, 80), (60, 90), (60, 100), (60, 144), (60, 240), (60, 360), (30, 40), (30, 60)] {
             let (picked, copies) = choose(clip, SEC / game);
             // The first half second it still looks at everything.
             assert!(copies <= picked.len() as i64 + 35, "{game} to {clip}: {copies} copies for {} frames", picked.len());
         }
     }
+    /// Real games are never exact: every frame up to 3 ms early or late.
+    fn uneven(fps: i64, from: i64, seconds: i64) -> impl Iterator<Item = i64> {
+        (0..seconds * fps).map(move |i| from * SEC + i * SEC / fps + (i * 7919 % 61 - 30) * MS / 10)
+    }
+    #[test]
+    fn an_uneven_game_saves_copies_and_loses_no_frames() {
+        for fps in [75, 80, 90, 100, 110, 144] {
+            let mut g = Game::new(60);
+            let k = g.play(uneven(fps, 5, 20)).len() as i64;
+            assert!(k >= 20 * 59, "{fps}: only {k} frames");
+            assert!(g.copies <= k + 20 * 4, "{fps}: {} copies for {k} frames", g.copies);
+        }
+    }
+    #[test]
+    fn a_busy_gpu_does_not_keep_windows_waiting() {
+        // Measured next to a game that uses the whole GPU: drawing a pair takes 8 to 16 ms.
+        for fps in [75, 90, 110, 144] {
+            let mut g = Game { drawing: 12 * MS, ..Game::new(60) };
+            let k = g.play(uneven(fps, 5, 20)).len() as i64;
+            assert!(k >= 20 * 59, "{fps}: only {k} frames");
+            assert!(g.late * 20 <= k, "{fps}: {} of {k} times too late", g.late);
+        }
+    }
+    #[test]
+    fn a_game_at_double_speed_stays_even() {
+        // Every other frame, and never by accident the one in between.
+        for (clip, game) in [(60, 120), (30, 60)] {
+            let k = Game::new(clip).play(uneven(game, 5, 20));
+            let (slot, off) = (SEC / clip as i64, 7 * MS);
+            assert!(k.windows(2).skip(60).all(|w| (w[1] - w[0] - slot).abs() < off), "{game} to {clip}");
+        }
+    }
     #[test]
     fn pacer_notices_a_game_that_slows_down() {
-        // Real games are never exact: every frame up to 3 ms early or late.
-        let game = |fps: i64, from: i64, seconds: i64| {
-            (0..seconds * fps).map(move |i| from * SEC + i * SEC / fps + (i * 7919 % 61 - 30) * MS / 10)
-        };
         let mut g = Game::new(60);
-        g.play(game(240, 5, 3));
+        g.play(uneven(240, 5, 3));
         assert!(g.pacer.lead.is_some());
-        for (fps, from) in [(60, 8), (75, 18)] {
-            let k = g.play(game(fps, from, 5));
+        for (fps, from) in [(60, 8), (65, 18)] {
+            let k = g.play(uneven(fps, from, 5));
             assert!(g.pacer.lead.is_none() && k.len() >= 297, "{fps}: {}", k.len());
-            g.play(game(240, from + 5, 3));
+            g.play(uneven(240, from + 5, 3));
             assert!(g.pacer.lead.is_some());
         }
     }
@@ -1131,9 +1199,10 @@ mod test {
     #[test]
     fn pacer_after_a_pause() {
         let mut r = Pacer { due: 100 * MS, ..Pacer::new(60) };
-        assert!(r.offer('a', 95 * MS).is_empty());
-        let k: Vec<char> = r.offer('b', 900 * MS).into_iter().map(|b| b.0).collect();
-        assert_eq!(k, ['a', 'b']);
+        r.offer('a', 95 * MS);
+        assert!(r.take_pair().is_empty());
+        r.offer('b', 900 * MS);
+        assert_eq!(r.take_pair(), [('a', 95 * MS), ('b', 900 * MS)]);
     }
     #[test]
     fn sizes() {
